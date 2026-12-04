@@ -328,6 +328,9 @@ class DownloadPlan:
     filename: str = ""
     series: str | None = None
     volume_labels: list[str] = field(default_factory=list)
+    # Какие книги попали в файл: «1-5» (номера томов) или «1-30» (подряд).
+    # Пусто у одиночной книги: её номер уже в названии.
+    books_range: str = ""
 
     @property
     def is_merged(self) -> bool:

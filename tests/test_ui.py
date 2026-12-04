@@ -507,6 +507,7 @@ class _FakeMessage:
         self.texts: list[str] = []
         self.markups: list[object] = []
         self.documents: list[tuple[bytes, str | None]] = []
+        self.document_names: list[str] = []
 
     async def answer(self, text: str, **kwargs) -> None:
         self.texts.append(text)
@@ -514,6 +515,8 @@ class _FakeMessage:
 
     async def answer_document(self, document, caption=None, **kwargs) -> None:
         self.documents.append((document.data, caption))
+        # BufferedInputFile хранит имя, под которым Telegram покажет файл.
+        self.document_names.append(getattr(document, "filename", ""))
 
 
 class _EditableMessage(_FakeMessage):
@@ -1033,3 +1036,50 @@ def test_build_router_registers_all_callbacks():
     assert len(router.message.handlers) >= 3
     # cancel, noop, alt, a, se, sf, pg, bk, dl
     assert len(router.callback_query.handlers) >= 9
+
+
+# --------------------------------------------------------------------------- #
+# Имя файла: сколько книг собрано
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.asyncio
+async def test_merged_file_name_and_caption_show_book_range():
+    """«Воздушные фрегаты» 1-5: это видно и в имени файла, и в подписи."""
+    from bot.ui.handlers import _run_download
+
+    books = [
+        _book(i, f"Том {i}", series_name="Фрегаты", series_number=i)
+        for i in range(1, 6)
+    ]
+    plan = make_plans(books, DownloadMode.MERGE, title="Воздушные фрегаты")[0]
+    downloader = _FakeDownloader([EpubResult(plan=plan, data=b"epub")])
+    ctx = _FakeCtx(downloader)
+    selection = Selection(books=books, title="Воздушные фрегаты")
+    query = _FakeQuery("dl:tok:merge")
+
+    await _run_download(ctx, query, selection, DownloadMode.MERGE)
+
+    assert query.message.document_names == ["Воздушные фрегаты 1-5.epub"]
+    assert query.message.documents[0][1] == "Воздушные фрегаты (1-5)"
+
+
+@pytest.mark.asyncio
+async def test_filtered_series_names_file_by_series_not_author():
+    """«📚 серия» → файл зовётся серией: «Фрегаты 1-2.epub», а не «Автор 1-2»."""
+    from bot.ui.handlers import _run_download
+
+    books = [
+        _book(1, "Юнга", series_name="Фрегаты", series_number=1),
+        _book(2, "Пилот", series_name="Фрегаты", series_number=2),
+        _book(3, "Другое"),
+    ]
+    selection = Selection(books=books, series_filter="Фрегаты", title="Автор")
+    plan = make_plans(books[:2], DownloadMode.MERGE, title="Фрегаты")[0]
+    downloader = _FakeDownloader([EpubResult(plan=plan, data=b"epub")])
+    ctx = _FakeCtx(downloader)
+    query = _FakeQuery("dl:tok:merge")
+
+    await _run_download(ctx, query, selection, DownloadMode.MERGE)
+
+    assert query.message.document_names == ["Фрегаты 1-2.epub"]
+    assert any("Фрегаты" in text for text in query.message.texts)

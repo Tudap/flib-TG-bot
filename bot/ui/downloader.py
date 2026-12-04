@@ -27,7 +27,15 @@ from bot.flibusta.flibusta_api import DownloadError, FlibustaAPI
 from bot.grouping.volumes import group_volumes
 from bot.models import Book, DownloadMode, DownloadPlan, VolumeGroup
 
-__all__ = ["EpubResult", "Downloader", "make_plans", "sanitize_filename"]
+__all__ = [
+    "EpubResult",
+    "Downloader",
+    "books_range_label",
+    "make_plans",
+    "plan_caption",
+    "plan_filename",
+    "sanitize_filename",
+]
 
 log = logging.getLogger(__name__)
 
@@ -53,8 +61,42 @@ def sanitize_filename(name: str) -> str:
     return (cleaned[:120] or "book") + ".epub"
 
 
-def _filename_for(plan: DownloadPlan) -> str:
-    return sanitize_filename(plan.title)
+def books_range_label(books: list[Book]) -> str:
+    """«1-5» — какие книги собраны в файл. У одиночной книги — пусто.
+
+    Номера томов берём, только если все книги из одной серии: у страницы
+    автора, где рядом «Фрегаты #1–5» и «Стрелок #1–7», min/max дал бы «1-7»
+    на 30 книг. В остальных случаях честнее «1-30» — это порядок внутри файла.
+    """
+    if len(books) < 2:
+        return ""
+    series = {book.series_name for book in books}
+    numbers = [book.series_number for book in books]
+    if len(series) == 1 and all(number is not None for number in numbers):
+        low, high = min(numbers), max(numbers)  # type: ignore[type-var]
+    else:
+        low, high = 1, len(books)
+    return str(low) if low == high else f"{low}-{high}"
+
+
+def plan_filename(plan: DownloadPlan) -> str:
+    """Имя файла для отправки: «Воздушные фрегаты 1-5.epub».
+
+    Диапазон книг в конце имени — чтобы по файлу в чате было видно, что внутри:
+    «Воздушные фрегаты.epub» у страницы 1 и у страницы 2 назывались бы
+    одинаково, хотя книги в них разные.
+    """
+    name = plan.title
+    if plan.books_range:
+        name = f"{name} {plan.books_range}"
+    return sanitize_filename(name)
+
+
+def plan_caption(plan: DownloadPlan) -> str:
+    """Подпись под файлом: название + «(1-5)», чтобы не открывать ради этого epub."""
+    if not plan.books_range:
+        return plan.title
+    return f"{plan.title} ({plan.books_range})"
 
 
 class Downloader:
@@ -180,4 +222,5 @@ def _merge_plan(books: list[Book], *, title: str | None = None) -> DownloadPlan:
         book_ids=[b.id for b in books],
         series=first.series_name,
         volume_labels=[b.title for b in books],
+        books_range=books_range_label(books),
     )

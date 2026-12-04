@@ -591,10 +591,17 @@ def _human_error(error: str) -> str:
 
 
 def _safe_name(plan) -> str:
-    """Безопасное имя файла для отправки."""
-    from bot.ui.downloader import sanitize_filename
+    """Имя файла для отправки: «Воздушные фрегаты 1-5.epub»."""
+    from bot.ui.downloader import plan_filename
 
-    return sanitize_filename(plan.title)
+    return plan_filename(plan)
+
+
+def _caption(plan) -> str:
+    """Подпись под файлом: «Воздушные фрегаты (1-5)»."""
+    from bot.ui.downloader import plan_caption
+
+    return escape(plan_caption(plan)[:1000])
 
 
 async def _run_single(
@@ -647,8 +654,11 @@ async def _run_download(
         )
         return
 
+    # Имя файла и сообщение о сборке называем по тому, что видит пользователь:
+    # отфильтрованную серию зовём серией, а не автором.
+    plan_title = selection.series_filter or selection.title or None
     try:
-        plans = make_plans(books, mode, title=selection.title or None)
+        plans = make_plans(books, mode, title=plan_title)
     except ValueError as exc:
         await query.message.answer(str(exc))  # type: ignore[union-attr]
         return
@@ -679,7 +689,7 @@ async def _send_results(
         if result.ok and result.data:
             await query.message.answer_document(  # type: ignore[union-attr]
                 BufferedInputFile(result.data, _safe_name(result.plan)),
-                caption=escape(result.plan.title[:1000]),
+                caption=_caption(result.plan),
             )
             sent += 1
         elif result.error:
