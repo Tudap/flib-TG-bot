@@ -9,7 +9,11 @@
 * запрос оказался фамилией, которую носят разные люди → экран выбора автора;
 * автор один → сразу страница его книг (по 30 книг, с листалкой);
 * серия → страница книг серии;
-* название/неоднозначный запрос → компактный экран результатов.
+* название/неоднозначный запрос → страница найденных книг.
+
+Страница книги устроена одинаково для всех случаев: короткая шапка, а под ней
+клавиатура, где заголовок серии открывает только её книги, а название книги
+скачивает ровно эту книгу.
 
 Зависимости передаются через :class:`BotContext`, чтобы тестировать хендлеры
 без реального Telegram-токена.
@@ -24,7 +28,13 @@ from typing import Protocol
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.config import Settings
 from bot.flibusta.flibusta_api import FlibustaAPI
@@ -32,18 +42,19 @@ from bot.models import Book, DownloadMode, SearchKind, SearchOutcome, dedupe_boo
 from bot.search.engine import SearchEngine
 from bot.ui.downloader import Downloader, EpubResult, make_plans
 from bot.ui.formatting import (
+    PageView,
+    author_label,
+    count_label,
     format_download_start,
     render_author_picker,
-    render_outcome,
     render_page,
 )
 from bot.ui.keyboards import (
     author_picker_keyboard,
     book_page_keyboard,
-    search_keyboard,
 )
 from bot.ui.store import Selection, SelectionStore
-from bot.utils.text import plural_ru
+from bot.utils.text import shorten
 
 __all__ = ["BotContext", "build_router"]
 
@@ -77,11 +88,6 @@ def _mode_of(raw: str) -> DownloadMode | None:
     return mapping.get(raw)
 
 
-def _count_label(count: int) -> str:
-    """«883 книги» — число с правильным склонением."""
-    return f"{count} {plural_ru(count, 'книга', 'книги', 'книг')}"
-
-
 # --------------------------------------------------------------------------- #
 # Текстовые сообщения
 # --------------------------------------------------------------------------- #
@@ -92,8 +98,9 @@ _WELCOME = (
     "• «Толстой» — покажу всех авторов с такой фамилией, выберешь нужного;\n"
     "• «Осколки клана» — поиск по названию книги;\n"
     "• «Гарри Поттер» — поиск по серии.\n\n"
-    "Список длинный? Листай страницами — внизу есть «◀ 1/30 ▶». "
-    "Кнопка с номером скачивает ровно эту книгу."
+    "Список книг — как на сайте: сначала серия, под ней её книги. "
+    "Нажми название книги — скачаю ровно её; нажми название серии — "
+    "покажу только эту серию. Длинный список листается «◀ 1/30 ▶»."
 )
 
 
@@ -140,9 +147,14 @@ def build_router(ctx: BotContext) -> Router:
         except Exception:  # noqa: BLE001 - сообщение могло быть уже удалено
             pass
 
+    @router.callback_query(F.data == "noop")
+    async def on_noop(query: CallbackQuery) -> None:
+        """Заголовок группы, по которому нечего открывать."""
+        await query.answer()
+
     @router.callback_query(F.data.startswith("alt:"))
     async def on_alternative(query: CallbackQuery) -> None:
-        parts = query.data.split(":")
+        parts = (query.data or "").split(":")
         if len(parts) != 3:
             await query.answer("Некорректная команда")
             return
@@ -170,7 +182,7 @@ def build_router(ctx: BotContext) -> Router:
     async def on_author_books(query: CallbackQuery) -> None:
         """Книги выбранного автора — страницей с листалкой."""
         try:
-            author_id = int(query.data.split(":", 1)[1])
+            author_id = int((query.data or "").split(":", 1)[1])
         except (ValueError, IndexError):
             await query.answer("Некорректный id автора")
             return
@@ -180,11 +192,16 @@ def build_router(ctx: BotContext) -> Router:
     async def on_series_books(query: CallbackQuery) -> None:
         """Книги серии — страницей с листалкой."""
         try:
-            series_id = int(query.data.split(":", 1)[1])
+            series_id = int((query.data or "").split(":", 1)[1])
         except (ValueError, IndexError):
             await query.answer("Некорректный id серии")
             return
         await handle_series(ctx, query, series_id)
+
+    @router.callback_query(F.data.startswith("sf:"))
+    async def on_series_filter(query: CallbackQuery) -> None:
+        """«📚 серия» — оставить в списке только книги этой серии."""
+        await handle_series_filter(ctx, query)
 
     @router.callback_query(F.data.startswith("pg:"))
     async def on_page(query: CallbackQuery) -> None:
@@ -193,8 +210,8 @@ def build_router(ctx: BotContext) -> Router:
 
     @router.callback_query(F.data.startswith("bk:"))
     async def on_single_book(query: CallbackQuery) -> None:
-        """Скачать ровно одну книгу из выборки (кнопка с номером)."""
-        parts = query.data.split(":")
+        """Скачать ровно одну книгу из выборки (кнопка с названием)."""
+        parts = (query.data or "").split(":")
         if len(parts) != 3:
             await query.answer("Некорректная команда")
             return
@@ -220,7 +237,7 @@ def build_router(ctx: BotContext) -> Router:
 
     @router.callback_query(F.data.startswith("dl:"))
     async def on_download(query: CallbackQuery) -> None:
-        parts = query.data.split(":")
+        parts = (query.data or "").split(":")
         if len(parts) != 3:
             await query.answer("Некорректная команда")
             return
@@ -242,13 +259,51 @@ def build_router(ctx: BotContext) -> Router:
 # --------------------------------------------------------------------------- #
 
 
-async def handle_page(ctx: BotContext, query: CallbackQuery) -> None:
-    """Листалка: перерисовывает сообщение на нужную страницу.
+def _header_for(selection: Selection) -> str:
+    """Заголовок страницы с учётом фильтра по серии."""
+    if not selection.series_filter:
+        return selection.header
+    books = selection.visible_books()
+    head = f"📚 Серия «{selection.series_filter}» — {count_label(len(books))}"
+    if selection.kind is SearchKind.AUTHOR and selection.title:
+        head += f"\n✍️ {selection.title}"
+    return head
 
-    Правим существующее сообщение (``edit_text``), а не шлём новое: иначе
-    листание по 24 страницам засоряет чат. Если сообщение уже нельзя
-    отредактировать (устарело/удалено) — отправляем новое.
+
+def _view_for(selection: Selection) -> PageView:
+    """Пересобирает страницу выборки: книги, группы и шапку."""
+    books = selection.visible_books()
+    names = selection.series_names()
+    index = {name: position for position, name in enumerate(names)}
+    groups = len(names) + (1 if any(not book.series_name for book in books) else 0)
+    return render_page(
+        books,
+        header=_header_for(selection),
+        page=selection.page,
+        page_size=selection.page_size,
+        series_index=index,
+        show_series=groups > 1 and not selection.series_filter,
+    )
+
+
+async def _edit_or_send(
+    query: CallbackQuery,
+    text: str,
+    markup: InlineKeyboardMarkup,
+) -> None:
+    """Правит сообщение на месте, а если оно устарело — шлёт новое.
+
+    Правка важнее: листание по 24 страницам иначе засоряет чат.
     """
+    try:
+        await query.message.edit_text(text, reply_markup=markup)  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - сообщение могло устареть
+        log.debug("не удалось отредактировать страницу, шлю новую", exc_info=True)
+        await query.message.answer(text, reply_markup=markup)  # type: ignore[union-attr]
+
+
+async def handle_page(ctx: BotContext, query: CallbackQuery) -> None:
+    """Листалка: перерисовывает сообщение на нужную страницу."""
     parts = (query.data or "").split(":")
     if len(parts) != 3:
         await query.answer("Некорректная команда")
@@ -264,24 +319,60 @@ async def handle_page(ctx: BotContext, query: CallbackQuery) -> None:
         await query.answer("Некорректная страница")
         return
 
-    view = render_page(
-        selection.books,
-        header=selection.header,
-        page=page,
-        page_size=selection.page_size,
-    )
-    if view.page == selection.page:
+    previous = selection.page
+    selection.page = page
+    view = _view_for(selection)
+    if view.page == previous:
         await query.answer(f"Страница {view.page} из {view.total_pages}")
         return
 
     selection.page = view.page
-    markup = book_page_keyboard(token, view)
-    try:
-        await query.message.edit_text(view.text, reply_markup=markup)  # type: ignore[union-attr]
-    except Exception:  # noqa: BLE001 - сообщение могло устареть
-        log.debug("не удалось отредактировать страницу, шлю новую", exc_info=True)
-        await query.message.answer(view.text, reply_markup=markup)  # type: ignore[union-attr]
+    markup = book_page_keyboard(
+        token,
+        view,
+        back=bool(selection.series_filter),
+    )
+    await _edit_or_send(query, view.text, markup)
     await query.answer(f"Страница {view.page} из {view.total_pages}")
+
+
+async def handle_series_filter(ctx: BotContext, query: CallbackQuery) -> None:
+    """Фильтр по серии: «📚 серия» показывает только её книги, «←» снимает."""
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        await query.answer("Некорректная команда")
+        return
+    token, raw_index = parts[1], parts[2]
+    selection = ctx.store.get(token)
+    if selection is None:
+        await query.answer("Список устарел — повторите поиск.")
+        return
+    try:
+        index = int(raw_index)
+    except ValueError:
+        await query.answer("Некорректная серия")
+        return
+
+    if index < 0:
+        selection.series_filter = None
+        note = "Все книги"
+    else:
+        names = selection.series_names()
+        if not 0 <= index < len(names):
+            await query.answer("Серия не найдена — повторите поиск.")
+            return
+        selection.series_filter = names[index]
+        note = f"Серия «{shorten(names[index], limit=40)}»"
+
+    selection.page = 1
+    view = _view_for(selection)
+    markup = book_page_keyboard(
+        token,
+        view,
+        back=selection.series_filter is not None,
+    )
+    await _edit_or_send(query, view.text, markup)
+    await query.answer(note)
 
 
 async def handle_author(ctx: BotContext, query: CallbackQuery, author_id: int) -> None:
@@ -297,7 +388,7 @@ async def handle_author(ctx: BotContext, query: CallbackQuery, author_id: int) -
         query.message,  # type: ignore[arg-type]
         books,
         kind=SearchKind.AUTHOR,
-        name=name,
+        title=name,
     )
 
 
@@ -313,7 +404,7 @@ async def handle_series(ctx: BotContext, query: CallbackQuery, series_id: int) -
         query.message,  # type: ignore[arg-type]
         ref.books,
         kind=SearchKind.SERIES,
-        name=ref.name,
+        title=ref.name,
         series=ref.name,
     )
 
@@ -342,7 +433,7 @@ async def _show_outcome(
                 target,
                 books,
                 kind=SearchKind.AUTHOR,
-                name=outcome.authors[0].name,
+                title=outcome.authors[0].name,
             )
             return
 
@@ -354,25 +445,25 @@ async def _show_outcome(
             target,
             ref.books,
             kind=SearchKind.SERIES,
-            name=ref.name,
+            title=ref.name,
             series=ref.name,
         )
         return
 
-    # 4. Название/неоднозначный запрос — компактный экран результатов.
-    # Двойники («Гарри Поттер и... просто Гарри» / «…просто Гарри») в выдаче
-    # по названию встречаются регулярно — схлопываем до показа.
-    outcome.books = dedupe_books(outcome.books)
-    text, numbered = render_outcome(outcome)
-    token = ctx.store.put(
-        Selection(
-            books=numbered,
-            kind=outcome.kind,
-            title=outcome.query,
-            page_size=_page_size(ctx),
-        )
+    # 4. Название/неоднозначный запрос — та же страница книг, но с пояснением,
+    #    почему поиск понят так, и с кнопками альтернативных трактовок.
+    #    Двойники («Гарри Поттер и... просто Гарри» / «…просто Гарри») в выдаче
+    #    по названию встречаются регулярно — схлопываем до показа.
+    await _show_books(
+        ctx,
+        target,
+        outcome.ordered_books(),
+        kind=outcome.kind,
+        title=outcome.query,
+        explanation=outcome.explanation,
+        alternatives=outcome.alternatives,
+        authors=[a for a in outcome.authors if a.id is not None][:3],
     )
-    await target.answer(text, reply_markup=search_keyboard(outcome, token, numbered))
 
 
 async def _show_author_picker(
@@ -395,12 +486,15 @@ async def _show_books(
     books: list[Book],
     *,
     kind: SearchKind,
-    name: str,
+    title: str,
     series: str | None = None,
+    explanation: str = "",
+    alternatives: list[SearchKind] | None = None,
+    authors: list | None = None,
 ) -> None:
     """Показывает первую страницу списка книг с листалкой.
 
-    Заголовок собирается здесь, а не у вызывающего: сначала отбрасываются
+    Шапка собирается здесь, а не у вызывающего: сначала отбрасываются
     двойники, и только потом считается «— N книг». Иначе заголовок обещал бы
     16 книг, а в списке было 8.
     """
@@ -409,27 +503,67 @@ async def _show_books(
     if limit and len(books) > limit:
         books = books[:limit]
 
+    if not books:
+        await target.answer(explanation or "Книг не нашлось.")
+        return
+
+    count = len(books)
     if kind is SearchKind.SERIES:
-        header = f"📚 Серия «{name}» — {_count_label(len(books))}"
+        header = f"📚 Серия «{title}» — {count_label(count)}"
+    elif kind is SearchKind.AUTHOR:
+        header = f"✍️ {title} — {count_label(count)}"
     else:
-        header = f"✍️ {name} — {_count_label(len(books))}"
+        head = explanation or "Вот что нашлось:"
+        header = f"{head}\n📖 {count_label(count)}"
 
     selection = Selection(
         books=list(books),
         kind=kind,
-        title=name,
+        title=title,
         series=series,
         header=header,
         page_size=_page_size(ctx),
     )
     token = ctx.store.put(selection)
-    view = render_page(
-        selection.books,
-        header=header,
-        page=1,
-        page_size=selection.page_size,
+    view = _view_for(selection)
+    await target.answer(
+        view.text,
+        reply_markup=book_page_keyboard(
+            token,
+            view,
+            top=_top_rows(token, alternatives or [], authors or []),
+        ),
     )
-    await target.answer(view.text, reply_markup=book_page_keyboard(token, view))
+
+
+def _top_rows(
+    token: str,
+    alternatives: list[SearchKind],
+    authors: list,
+) -> list[list[InlineKeyboardButton]]:
+    """Ряды над списком книг: альтернативы поиска и авторы найденных книг."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for alt in alternatives[:3]:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔍 Искать как {alt.label}",
+                    callback_data=f"alt:{token}:{alt.value}",
+                )
+            ]
+        )
+    for author in authors[:3]:
+        if author.id is None:
+            continue
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=author_label(author),
+                    callback_data=f"a:{author.id}",
+                )
+            ]
+        )
+    return rows
 
 
 # --------------------------------------------------------------------------- #
@@ -468,7 +602,7 @@ async def _run_single(
     query: CallbackQuery,
     book: Book,
 ) -> None:
-    """Скачивает и отправляет ровно одну книгу (кнопка с номером)."""
+    """Скачивает и отправляет ровно одну книгу (кнопка с названием)."""
     if book.only_other_formats:
         # На Флибусте у книги только djvu/pdf — конвертировать нечего.
         await query.message.answer(  # type: ignore[union-attr]

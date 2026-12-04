@@ -155,6 +155,28 @@ async def test_ambiguous_authors_sorted_by_books_count():
 
 
 @pytest.mark.asyncio
+async def test_author_choice_sorted_by_books_count_not_score():
+    """Оценка похожести уже отработала в фильтре — в списке важнее объём.
+
+    «Толстая» (женская форма, оценка ниже) с 7 книгами должна стоять выше
+    однофамильца с одной книгой, иначе она уезжает в самый конец списка.
+    """
+    api = FakeAPI(
+        authors=_hits(
+            ("Иван Иванович Толстой", 1, 0.9),
+            ("Александра Николаевна Толстая", 7, 0.6),
+        )
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Толстой")
+
+    assert [a.name for a in outcome.authors] == [
+        "Александра Николаевна Толстая",
+        "Иван Иванович Толстой",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_unique_surname_loads_books_without_choosing():
     api = FakeAPI(
         authors=_hits(

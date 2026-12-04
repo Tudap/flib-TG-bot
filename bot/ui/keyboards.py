@@ -5,40 +5,43 @@
 
 * ``a:<author_id>``          — показать книги автора (в т. ч. из списка выбора);
 * ``se:<series_id>``         — показать книги серии;
+* ``sf:<token>:<index>``     — отфильтровать текущий список по серии
+  (``-1`` — снять фильтр, «← Все книги»);
 * ``alt:<token>:<kind>``     — перетрактовать запрос (альтернатива);
 * ``pg:<token>:<page>``      — перейти на страницу списка;
 * ``dl:<token>:<mode>``      — скачать книги текущей страницы в режиме ``mode``;
 * ``bk:<token>:<book_id>``   — скачать ровно одну книгу из выборки;
+* ``noop``                   — заголовок группы, по которому нечего открывать;
 * ``cancel``                 — отмена.
 
 Пользовательский ввод в callback не попадает напрямую — только числовые id и
 токены, сгенерированные нами.
+
+Раскладка повторяет страницу Флибусты: заголовок серии — отдельная кнопка
+(по ней открываются только книги этой серии), под ним книги во всю ширину,
+чтобы название было видно целиком, а не «1», «2», «3».
 """
 
 from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.models import Author, Book, SearchOutcome
-from bot.ui.formatting import PageView
+from bot.models import Author, Book
+from bot.ui.formatting import (
+    MAX_BUTTON_CHARS,
+    PageView,
+    author_label,
+    book_label,
+)
+from bot.utils.text import shorten
 
 __all__ = [
     "author_buttons",
     "author_picker_keyboard",
     "book_buttons",
     "book_page_keyboard",
-    "download_keyboard",
     "page_buttons",
-    "search_keyboard",
-    "series_keyboard",
-    "author_books_keyboard",
 ]
-
-# Сколько кнопок-номеров ставим в один ряд.
-BOOKS_PER_ROW = 6
-
-# Сколько кнопок-авторов ставим в один ряд.
-AUTHORS_PER_ROW = 5
 
 
 def _btn(text: str, callback_data: str) -> InlineKeyboardButton:
@@ -56,7 +59,6 @@ def _bulk_rows(token: str, count: int) -> list[list[InlineKeyboardButton]]:
             _btn(f"📄 По одному ({count})", f"dl:{token}:separate"),
             _btn(f"📕 Одной книгой ({count})", f"dl:{token}:merge"),
         ],
-        [_btn("📚 Тома вместе", f"dl:{token}:merge_volumes")],
     ]
 
 
@@ -65,44 +67,26 @@ def book_buttons(
     token: str,
     *,
     start: int = 1,
-    per_row: int = BOOKS_PER_ROW,
 ) -> list[list[InlineKeyboardButton]]:
-    """Ряды кнопок-номеров «1», «2», … — по одной книге на кнопку.
+    """Кнопки книг: по одной в ряд, с названием и сквозным номером.
 
-    Номер кнопки совпадает с номером строки в тексте сообщения: ``books`` —
-    это ровно тот список, который вернул рендер, а ``start`` — номер первой
-    книги (на второй странице он равен 31). В callback кладём id книги, а не
-    её позицию: выборка в store может быть шире показанной страницы.
+    ``start`` — номер первой книги (на второй странице он равен 31). В callback
+    кладём id книги, а не её позицию: выборка в store может быть шире показанной
+    страницы.
     """
-    rows: list[list[InlineKeyboardButton]] = []
-    for offset in range(0, len(books), max(1, per_row)):
-        chunk = books[offset : offset + per_row]
-        rows.append(
-            [
-                _btn(str(start + offset + index), f"bk:{token}:{book.id}")
-                for index, book in enumerate(chunk)
-            ]
-        )
-    return rows
+    return [
+        [_btn(book_label(book, start + offset), f"bk:{token}:{book.id}")]
+        for offset, book in enumerate(books)
+    ]
 
 
-def author_buttons(
-    authors: list[Author],
-    *,
-    per_row: int = AUTHORS_PER_ROW,
-) -> list[list[InlineKeyboardButton]]:
-    """Ряды кнопок-номеров для выбора автора."""
-    rows: list[list[InlineKeyboardButton]] = []
-    for offset in range(0, len(authors), max(1, per_row)):
-        chunk = authors[offset : offset + per_row]
-        rows.append(
-            [
-                _btn(str(offset + index + 1), f"a:{author.id}")
-                for index, author in enumerate(chunk)
-                if author.id is not None
-            ]
-        )
-    return [row for row in rows if row]
+def author_buttons(authors: list[Author]) -> list[list[InlineKeyboardButton]]:
+    """Кнопки выбора автора: имя с числом книг, по одной в ряд."""
+    return [
+        [_btn(author_label(author), f"a:{author.id}")]
+        for author in authors
+        if author.id is not None
+    ]
 
 
 def page_buttons(
@@ -125,102 +109,71 @@ def page_buttons(
     return [row]
 
 
+def _series_header(
+    token: str,
+    series: str | None,
+    index: int,
+    total: int,
+    shown: int,
+) -> InlineKeyboardButton:
+    """Кнопка-заголовок группы: «📚 Серия · 11» или «📄 Вне серий · 2».
+
+    Если серия не влезла на страницу целиком, в подписи видно «6 из 7» —
+    иначе счётчик спорил бы с числом книг под заголовком.
+    """
+    if series is None:
+        return _btn(f"📄 Вне серий · {total}", "noop")
+    suffix = f" · {shown} из {total}" if shown < total else f" · {total}"
+    label = shorten(f"📚 {series}{suffix}", limit=MAX_BUTTON_CHARS)
+    if index < 0:
+        # Серия известна по названию, но фильтровать по ней нечем.
+        return _btn(label, "noop")
+    return _btn(label, f"sf:{token}:{index}")
+
+
 def book_page_keyboard(
     token: str,
     view: PageView,
     *,
     bulk: bool = True,
+    back: bool = False,
+    top: list[list[InlineKeyboardButton]] | None = None,
 ) -> InlineKeyboardMarkup:
-    """Клавиатура страницы: номера книг, листалка, пакетные режимы, отмена."""
-    rows = book_buttons(view.numbered, token, start=view.first_number)
+    """Клавиатура страницы: серии и книги, листалка, пакетные режимы, отмена.
+
+    ``top`` — дополнительные ряды сверху (альтернативы поиска, авторы),
+    ``back`` — кнопка «← Все книги», когда включён фильтр по серии.
+    """
+    rows: list[list[InlineKeyboardButton]] = [list(row) for row in (top or [])]
+
+    offset = 0
+    for group in view.groups:
+        if view.show_series:
+            rows.append(
+                [
+                    _series_header(
+                        token,
+                        group.series,
+                        group.index,
+                        group.total,
+                        len(group.books),
+                    )
+                ]
+            )
+        rows.extend(book_buttons(group.books, token, start=view.first_number + offset))
+        offset += len(group.books)
+
     rows.extend(page_buttons(token, view.page, view.total_pages))
     if bulk and len(view.numbered) > 1:
         rows.extend(_bulk_rows(token, len(view.numbered)))
+    if back:
+        rows.append([_btn("← Все книги", f"sf:{token}:-1")])
     rows.append([_btn("❌ Отмена", "cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def author_picker_keyboard(authors: list[Author]) -> InlineKeyboardMarkup:
-    """Клавиатура выбора автора: только номера и отмена."""
+    """Клавиатура выбора автора: имена и отмена."""
     rows = author_buttons(authors)
-    rows.append([_btn("❌ Отмена", "cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def search_keyboard(
-    outcome: SearchOutcome,
-    token: str,
-    books: list[Book] | None = None,
-) -> InlineKeyboardMarkup:
-    """Клавиатура результата поиска.
-
-    По умолчанию предлагает режимы скачивания для найденного; для автора —
-    кнопки по сериям и «показать книги», для серии — «показать книги серии».
-    ``books`` — пронумерованный список из ``render_outcome``: под ним
-    появляются кнопки скачивания отдельных книг.
-    """
-    rows: list[list[InlineKeyboardButton]] = []
-
-    # Альтернативные трактовки («искать как серию» и т. п.).
-    for alt in outcome.alternatives[:3]:
-        rows.append([_btn(f"🔍 Искать как {alt.label}", f"alt:{token}:{alt.value}")])
-
-    if outcome.authors:
-        author = outcome.authors[0]
-        if author.id is not None:
-            rows.append([_btn("📚 Показать все книги автора", f"a:{author.id}")])
-
-    # Серии — отдельными кнопками, чтобы можно было скачать серию целиком.
-    for ref in outcome.series[:5]:
-        if ref.id is None:
-            continue
-        rows.append([_btn(f"📚 {ref.name} ({ref.count})", f"se:{ref.id}")])
-
-    # Скачивание одной книги — сразу под списком, до «пакетных» режимов.
-    if books:
-        rows.extend(book_buttons(books, token))
-
-    # Режимы скачивания — если есть из чего скачивать.
-    if books and len(books) > 1:
-        rows.extend(_bulk_rows(token, len(books)))
-
-    rows.append([_btn("❌ Отмена", "cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def author_books_keyboard(
-    author_id: int,
-    token: str,
-    books: list[Book] | None = None,
-) -> InlineKeyboardMarkup:
-    """Клавиатура списка книг автора (без пагинации — совместимость)."""
-    rows: list[list[InlineKeyboardButton]] = []
-    if books:
-        rows.extend(book_buttons(books, token))
-    if books and len(books) > 1:
-        rows.extend(_bulk_rows(token, len(books)))
-    rows.append([_btn("❌ Отмена", "cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def series_keyboard(
-    series_id: int,
-    token: str,
-    books: list[Book] | None = None,
-) -> InlineKeyboardMarkup:
-    """Клавиатура после «показать серию»."""
-    return author_books_keyboard(series_id, token, books)
-
-
-def download_keyboard(
-    token: str,
-    books: list[Book] | None = None,
-) -> InlineKeyboardMarkup:
-    """Клавиатура списка книг: номера + пакетные режимы (без пагинации)."""
-    rows: list[list[InlineKeyboardButton]] = []
-    if books:
-        rows.extend(book_buttons(books, token))
-    if books and len(books) > 1:
-        rows.extend(_bulk_rows(token, len(books)))
     rows.append([_btn("❌ Отмена", "cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

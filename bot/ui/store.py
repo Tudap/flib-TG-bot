@@ -42,16 +42,34 @@ class Selection:
     header: str = ""
     page: int = 1
     page_size: int = _DEFAULT_PAGE_SIZE
+    # Название серии, по которой сейчас отфильтрован список (None — все книги).
+    series_filter: str | None = None
     created_at: float = field(default_factory=time.monotonic)
 
+    def series_names(self) -> list[str]:
+        """Серии выборки в порядке появления — по индексу работает фильтр."""
+        seen: list[str] = []
+        for book in self.books:
+            name = book.series_name
+            if name and name not in seen:
+                seen.append(name)
+        return seen
+
+    def visible_books(self) -> list[Book]:
+        """Книги с учётом фильтра по серии — ровно то, что видит пользователь."""
+        if not self.series_filter:
+            return list(self.books)
+        return [book for book in self.books if book.series_name == self.series_filter]
+
     def total_pages(self) -> int:
-        return max(1, ceil(len(self.books) / max(1, self.page_size)))
+        return max(1, ceil(len(self.visible_books()) / max(1, self.page_size)))
 
     def page_books(self) -> list[Book]:
         """Книги текущей страницы — ровно то, что видит пользователь."""
+        books = self.visible_books()
         size = max(1, self.page_size)
         start = (max(1, self.page) - 1) * size
-        return self.books[start : start + size]
+        return books[start : start + size]
 
     def expired(self, now: float) -> bool:
         return now - self.created_at > _TTL
