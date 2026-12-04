@@ -24,6 +24,7 @@ from bot.ui.formatting import (
     book_label,
     count_label,
     display_title,
+    needs_author_in_buttons,
     render_author_picker,
     render_page,
 )
@@ -180,6 +181,87 @@ def test_book_label_has_number_and_title():
     assert book_label(_book(1, "Юнга"), 7) == "7. Юнга"
 
 
+def test_book_label_omits_author_by_default():
+    """На странице автора его фамилия на каждой кнопке — шум."""
+    book = Book(id=1, title="Юнга", authors=["Иван Валерьевич Оченков"])
+
+    assert book_label(book, 1) == "1. Юнга"
+
+
+def test_book_label_adds_author_when_requested():
+    book = Book(id=1, title="Не время умирать", authors=["Джон Голд"])
+
+    assert book_label(book, 1, with_author=True) == "1. Не время умирать · Голд"
+
+
+def test_book_label_uses_surnames_of_all_coauthors():
+    """ФИО с отчеством в кнопку не влезает, а различить книги хватает фамилий."""
+    book = Book(
+        id=1,
+        title="Не время умирать",
+        authors=["Дмитрий Валентинович Янковский", "Андрей Леонидович Звонков"],
+    )
+
+    assert book_label(book, 1, with_author=True) == (
+        "1. Не время умирать · Янковский, Звонков"
+    )
+
+
+def test_book_label_folds_many_authors():
+    book = Book(
+        id=1,
+        title="Сборник",
+        authors=["Иван Петров", "Пётр Иванов", "Сидор Сидоров", "Анна Смирнова"],
+    )
+
+    assert book_label(book, 1, with_author=True).endswith("· Петров, Иванов +2")
+
+
+def test_book_label_keeps_djvu_marker_with_author():
+    book = Book(
+        id=1, title="Анна Каренина", authors=["Лев Николаевич Толстой"],
+        has_fb2=False, has_epub=False, formats_known=True,
+    )
+
+    label = book_label(book, 3, with_author=True)
+
+    assert label == "3. Анна Каренина · только djvu/pdf · Толстой"
+
+
+def test_book_label_with_author_fits_button_limit():
+    book = Book(
+        id=1, title="Очень длинное название " * 6, authors=["Иван Оченков"],
+        has_fb2=False, has_epub=False, formats_known=True,
+    )
+
+    label = book_label(book, 1, with_author=True)
+
+    assert len(label) <= 60
+    assert label.endswith("только djvu/pdf · Оченков")
+
+
+def test_needs_author_in_buttons_by_authors_not_by_title():
+    """Девять одинаковых названий разных авторов — автора показать надо."""
+    books = [
+        Book(id=1, title="Не время умирать", authors=["Джон Голд"]),
+        Book(id=2, title="Не время умирать", authors=["Евгений Сай"]),
+    ]
+
+    assert needs_author_in_buttons(books) is True
+    assert needs_author_in_buttons([_book(i, f"Книга {i}") for i in range(1, 4)]) is False
+
+
+def test_render_page_shows_author_only_for_mixed_list():
+    mixed = [
+        Book(id=1, title="Не время умирать", authors=["Джон Голд"]),
+        Book(id=2, title="Не время умирать", authors=["Евгений Сай"]),
+    ]
+    single = [_book(1, "Юнга"), _book(2, "Пилот")]
+
+    assert render_page(mixed).show_author is True
+    assert render_page(single).show_author is False
+
+
 def test_display_title_strips_series_suffix():
     book = _book(
         1,
@@ -230,6 +312,20 @@ def test_book_buttons_use_book_ids_and_global_numbers():
 
     assert [row[0].text for row in rows] == ["31. Юнга", "32. Пилот"]
     assert [row[0].callback_data for row in rows] == ["bk:tok:101", "bk:tok:102"]
+
+
+def test_book_buttons_sign_authors_for_mixed_lists():
+    """Клавиатура страницы сама подписывает автора, когда авторы разные."""
+    books = [
+        Book(id=1, title="Не время умирать", authors=["Джон Голд"]),
+        Book(id=2, title="Не время умирать", authors=["Евгений Сай"]),
+    ]
+    view = render_page(books, header="Понял, ищу по названию.")
+
+    labels = _labels(book_page_keyboard("tok", view))
+
+    assert "1. Не время умирать · Голд" in labels
+    assert "2. Не время умирать · Сай" in labels
 
 
 def test_series_header_button_filters_by_index():

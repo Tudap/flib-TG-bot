@@ -67,15 +67,22 @@ def book_buttons(
     token: str,
     *,
     start: int = 1,
+    with_author: bool = False,
 ) -> list[list[InlineKeyboardButton]]:
     """Кнопки книг: по одной в ряд, с названием и сквозным номером.
 
     ``start`` — номер первой книги (на второй странице он равен 31). В callback
     кладём id книги, а не её позицию: выборка в store может быть шире показанной
-    страницы.
+    страницы. ``with_author`` — подписать автора (нужно в выдаче по названию,
+    где рядом стоят книги разных людей).
     """
     return [
-        [_btn(book_label(book, start + offset), f"bk:{token}:{book.id}")]
+        [
+            _btn(
+                book_label(book, start + offset, with_author=with_author),
+                f"bk:{token}:{book.id}",
+            )
+        ]
         for offset, book in enumerate(books)
     ]
 
@@ -160,7 +167,14 @@ def book_page_keyboard(
                     )
                 ]
             )
-        rows.extend(book_buttons(group.books, token, start=view.first_number + offset))
+        rows.extend(
+            book_buttons(
+                group.books,
+                token,
+                start=view.first_number + offset,
+                with_author=view.show_author,
+            )
+        )
         offset += len(group.books)
 
     rows.extend(page_buttons(token, view.page, view.total_pages))

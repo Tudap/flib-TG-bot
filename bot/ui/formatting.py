@@ -27,6 +27,7 @@ from bot.models import Author, Book
 from bot.utils.text import clean_spaces, plural_ru, shorten, strip_series_suffix
 
 __all__ = [
+    "AUTHOR_IN_BUTTON_CHARS",
     "DEFAULT_PAGE_SIZE",
     "EMPTY_TEXT",
     "MAX_AUTHORS_IN_PICKER",
@@ -41,8 +42,10 @@ __all__ = [
     "display_title",
     "format_download_start",
     "group_books",
+    "needs_author_in_buttons",
     "render_author_picker",
     "render_page",
+    "short_author",
 ]
 
 # Сколько книг на одной странице списка. Одна книга — одна кнопка во всю
@@ -56,6 +59,11 @@ MAX_AUTHORS_IN_PICKER = 20
 # Предел длины подписи кнопки: Telegram обрезает длинные подписи сам, но
 # непредсказуемо — лучше обрезать по границе слова заранее.
 MAX_BUTTON_CHARS = 60
+
+# Сколько символов в подписи кнопки отдаём автору, когда он нужен. Дальше
+# название перестало бы помещаться: девять «Не время умирать» различимы и по
+# фамилии, а полное ФИО с отчеством всё равно не влезает целиком.
+AUTHOR_IN_BUTTON_CHARS = 22
 
 # Подсказки под шапкой: что вообще можно нажимать.
 SINGLE_HINT = "📥 Нажми название книги — скачаю её в epub."
@@ -90,17 +98,44 @@ def author_label(author: Author) -> str:
     return shorten(name, limit=MAX_BUTTON_CHARS)
 
 
-def book_label(book: Book, number: int) -> str:
-    """Подпись кнопки книги: «17. Название» (+ пометка про djvu/pdf).
+def short_author(book: Book, *, limit: int = AUTHOR_IN_BUTTON_CHARS) -> str:
+    """Короткая подпись автора для кнопки: фамилии, а не ФИО с отчеством.
 
-    Пометка добавляется после обрезки названия, иначе ``shorten`` съел бы её
-    у длинных названий — а именно для книг без fb2 она важнее всего.
+    «Дмитрий Валентинович Янковский, Андрей Леонидович Звонков» в кнопку не
+    влезает и не нужен: различить книги помогают фамилии. Больше трёх авторов
+    сворачиваются в «Янковский, Звонков +2».
+    """
+    names = [clean_spaces(name).split() for name in book.authors]
+    surnames = [parts[-1] for parts in names if parts]
+    if not surnames:
+        return ""
+    if len(surnames) > 2:
+        shown = surnames[:2]
+        return shorten(f"{', '.join(shown)} +{len(surnames) - 2}", limit=limit)
+    return shorten(", ".join(surnames), limit=limit)
+
+
+def book_label(book: Book, number: int, *, with_author: bool = False) -> str:
+    """Подпись кнопки книги: «17. Название» (+ автор и пометка про djvu/pdf).
+
+    ``with_author`` нужен там, где в одном списке лежат книги разных авторов:
+    поиск по названию отдаёт девять строк «Не время умирать» подряд, и без
+    автора непонятно, чем «1» отличается от «2». На странице автора подпись
+    автора — шум на 883 кнопках, поэтому по умолчанию выключена.
+
+    Пометки добавляются после обрезки названия, иначе ``shorten`` съел бы их
+    у длинных названий — а именно для книг без fb2 пометка важнее всего.
     """
     prefix = f"{number}. "
-    suffix = " · только djvu/pdf" if book.only_other_formats else ""
-    limit = MAX_BUTTON_CHARS - len(prefix) - len(suffix)
+    marker = " · только djvu/pdf" if book.only_other_formats else ""
+    author = ""
+    if with_author:
+        name = short_author(book)
+        if name:
+            author = f" · {name}"
+    limit = MAX_BUTTON_CHARS - len(prefix) - len(marker) - len(author)
     title = shorten(display_title(book), limit=max(8, limit))
-    return f"{prefix}{title}{suffix}"
+    return f"{prefix}{title}{marker}{author}"
 
 
 @dataclass(slots=True)
@@ -131,6 +166,9 @@ class PageView:
     # Показывать ли заголовки серий: они нужны, только когда групп больше
     # одной, иначе «серия» — это и есть весь экран.
     show_series: bool = False
+    # Показывать ли автора в подписи книги: нужно, когда в списке лежат книги
+    # разных авторов (поиск по названию), иначе «1.» и «2.» неразличимы.
+    show_author: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -177,6 +215,21 @@ def group_books(
 # --------------------------------------------------------------------------- #
 
 
+def needs_author_in_buttons(books: list[Book]) -> bool:
+    """Разные ли авторы у книг списка — надо ли подписывать автора в кнопках.
+
+    Поиск по названию отдаёт книги разных людей: девять «Не время умирать»
+    подряд, и без автора не понять, какая из них чья. На странице автора или
+    серии автор один — там подпись была бы повтором на каждой кнопке.
+    """
+    keys: set[str] = set()
+    for book in books:
+        keys.add(short_author(book).casefold())
+        if len(keys) > 1:
+            return True
+    return False
+
+
 def render_page(
     books: list[Book],
     *,
@@ -187,12 +240,16 @@ def render_page(
     series_hint: str | None = SERIES_HINT,
     series_index: Mapping[str, int] | None = None,
     show_series: bool | None = None,
+    show_author: bool | None = None,
 ) -> PageView:
     """Страница списка книг: шапка, «страница N из M» и подсказки.
 
     Нумерация сквозная по всему списку (на второй странице — 31, 32, …), чтобы
     номер книги не зависел от страницы. Порядок книг задан вызывающим (серия —
     по номеру тома, автор — по серии), алфавит его бы сломал.
+
+    ``show_author`` по умолчанию решается по самому списку: если авторов
+    несколько, подпись включается — иначе девять «Не время умирать» неотличимы.
     """
     size = max(1, int(page_size))
     total = len(books)
@@ -204,6 +261,8 @@ def render_page(
     groups = group_books(chunk, all_books=books, series_index=series_index)
     if show_series is None:
         show_series = len(groups) > 1
+    if show_author is None:
+        show_author = needs_author_in_buttons(books)
 
     lines: list[str] = []
     if header:
@@ -232,6 +291,7 @@ def render_page(
         total_pages=total_pages,
         total_books=total,
         show_series=show_series,
+        show_author=show_author,
     )
 
 
