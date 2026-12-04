@@ -1,0 +1,39 @@
+# Что НЕ отправлять в контекст сборки Docker.
+# Чем короче список — тем быстрее сборка и тем меньше риск утащить секреты.
+
+# Секреты и локальная конфигурация — ВАЖНЕЕ ВСЕГО: токен не должен попасть
+# в образ. В контейнер .env приходит через env_file в docker-compose.yml.
+.env
+.env.*
+!.env.example
+
+# Git и редакторы
+.git
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+
+# Виртуальное окружение и кэши
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Тесты не нужны в рантайме
+tests/
+
+# SQLite-дампы Флибусты (129 МБ) больше не используются: поиск идёт по HTTP.
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Документация и служебные файлы
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore

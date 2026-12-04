@@ -132,6 +132,21 @@ cp .env.example .env   # и заполните BOT_TOKEN
 .venv/bin/python -m bot
 ```
 
+## Запуск на сервере в Docker
+
+Бот упакован в контейнер: база данных и запись на диск не нужны, порты наружу
+не публикуются (long polling).
+
+```bash
+cp .env.example .env && chmod 600 .env   # вписать BOT_TOKEN
+docker compose up -d --build
+docker compose logs -f
+```
+
+Подробная инструкция — установка Docker на сервер, переменные, обновление,
+автозапуск, диагностика (`TelegramConflictError`, `HTTP 502/503` от Флибусты,
+прокси): **[DOCKER.md](DOCKER.md)**.
+
 ## Настройки списков
 
 | Переменная | По умолчанию | Что делает |
