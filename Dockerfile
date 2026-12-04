@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot ./bot
 
 # Непривилегированный пользователь: даже при RCE в боте процесс не root.
-RUN useradd --create-dirs --uid 10001 --shell /usr/sbin/nologin appuser \
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
     && mkdir -p /tmp/books-bot \
     && chown -R appuser:appuser /app /tmp/books-bot
 
