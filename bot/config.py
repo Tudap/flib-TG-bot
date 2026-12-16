@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 __all__ = ["Settings", "get_settings"]
 
@@ -27,7 +28,12 @@ class Settings(BaseSettings):
 
     # --- Telegram ---
     bot_token: SecretStr = Field(default=SecretStr(""), alias="BOT_TOKEN")
-    admin_ids: list[int] = Field(default_factory=list, alias="ADMIN_IDS")
+    # NoDecode: список приходит из окружения строкой «1,2,3», а не JSON, и
+    # разбирается валидатором _split_csv ниже. Без NoDecode pydantic-settings
+    # сначала пытается вызвать json.loads на значении и падает ещё до валидатора.
+    admin_ids: Annotated[list[int], NoDecode] = Field(
+        default_factory=list, alias="ADMIN_IDS"
+    )
 
     # --- Флибуста ---
     # Основное зеркало: с него идут поиск (/booksearch) и страницы /a /s /b.
@@ -37,7 +43,7 @@ class Settings(BaseSettings):
     # на старой разметке и умеет искать только авторов, поэтому в список по
     # умолчанию не входит (её можно добавить вручную, но поиск книг и серий
     # на ней работать не будет).
-    flibusta_mirrors: list[str] = Field(
+    flibusta_mirrors: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["https://flibusta.site"],
         alias="FLIBUSTA_MIRRORS",
     )
