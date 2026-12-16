@@ -2,7 +2,7 @@
 
 Это «мозг» бота между пользовательским запросом и слоем данных. Он:
 
-1. параллельно ищет авторов, серии и книги;
+1. ищет авторов, серии и книги одним общим запросом к Флибусте;
 2. классифицирует запрос: автор / название книги / серия / неоднозначно;
 3. достраивает результат (для автора — его книги по сериям; для серии —
    книги в правильном порядке; для названия — совпавшие книги);
@@ -18,7 +18,12 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from bot.flibusta.flibusta_api import FlibustaAPI, AuthorHit, SeriesHit
+from bot.flibusta.flibusta_api import (
+    AuthorHit,
+    FlibustaAPI,
+    FlibustaError,
+    SeriesHit,
+)
 from bot.grouping.volumes import sort_books_by_volume
 from bot.models import (
     Author,
@@ -37,9 +42,17 @@ from bot.utils.text import (
     tokens,
 )
 
-__all__ = ["SearchEngine", "author_matches_query"]
+__all__ = ["SearchEngine", "SearchUnavailable", "author_matches_query"]
 
 log = logging.getLogger(__name__)
+
+
+class SearchUnavailable(FlibustaError):
+    """Не удалось опросить Флибусту: ни одна ветка поиска не ответила.
+
+    Это не «ничего не нашлось»: поиск не выполнился из-за недоступности
+    зеркал/сайта, и пользователю нужно сказать именно это.
+    """
 
 # Насколько близко должны быть оценки, чтобы добавить вторую трактовку в
 # «альтернативы» (например, «Война и мир» — и книга, и серия).
@@ -119,34 +132,75 @@ class SearchEngine:
         self,
         query: str,
     ) -> tuple[IntentScores, list[AuthorHit], list[SeriesHit], list[Book]]:
-        """Запускает три поиска параллельно и считает оценки трактовок.
+        """Ищет авторов, серии и книги и считает оценки трактовок.
 
-        Флибуста регулярно отдаёт 502 на отдельные ветки поиска, поэтому
-        ошибки не пробрасываем: если авторы нашли́сь, а серии — нет, ответ всё
-        равно должен собраться. Полный отказ виден по пустым результатам.
+        Основной путь — один общий запрос ``/booksearch?ask=…``. Если API не
+        умеет ``search_all`` (например, заглушка в тестах), запрашиваем три
+        ветки параллельно. Частичный сбой веток деградирует до того, что
+        успели найти; если не ответила ни одна ветка, бросаем
+        :class:`SearchUnavailable`, а не притворяемся, что «ничего не нашлось».
         """
-        searches = (
-            ("авторы", lambda: self.api.search_authors(query, limit=_AUTHOR_SEARCH_LIMIT)),
-            ("серии", lambda: self.api.search_series(query, limit=8)),
-            ("книги", lambda: self.api.search_books(query, limit=10)),
-        )
-        results = await asyncio.gather(
-            *(call() for _, call in searches), return_exceptions=True
-        )
-        collected: list[list] = []
-        for (what, call), result in zip(searches, results):
-            if isinstance(result, BaseException):
-                # Флибуста любит отдавать 502 на одну из веток. Один повтор
-                # после того, как остальные запросы улеглись, обычно проходит:
-                # без него точная серия терялась и запрос уходил в «названия».
-                log.warning("поиск (%s) не удался: %s; повторяю", what, result)
+        # Основной путь — один общий запрос /booksearch?ask=…: он сразу отдаёт
+        # авторов, серии и книги. Старый путь из трёх параллельных запросов
+        # оставлен для совместимости с API без search_all (например, заглушек
+        # в тестах).
+        search_all = getattr(self.api, "search_all", None)
+        if callable(search_all):
+            limits = {
+                "authors_limit": _AUTHOR_SEARCH_LIMIT,
+                "series_limit": 8,
+                "books_limit": 10,
+            }
+            try:
+                combined = await search_all(query, **limits)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - один повтор, как и раньше
+                log.warning("общий поиск не удался: %s; повторяю", exc)
                 try:
-                    result = await call()
-                except Exception as exc:  # noqa: BLE001 - деградируем, не падаем
-                    log.warning("повтор поиска (%s) тоже не удался: %s", what, exc)
-                    result = []
-            collected.append(list(result))
-        authors_hits, series_hits, books = collected
+                    combined = await search_all(query, **limits)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc2:  # noqa: BLE001
+                    raise SearchUnavailable(
+                        f"Флибуста не ответила на запрос {query!r}: {exc2}"
+                    ) from exc2
+            authors_hits = list(combined.authors)
+            series_hits = list(combined.series)
+            books = list(combined.books)
+        else:
+            searches = (
+                ("авторы", lambda: self.api.search_authors(query, limit=_AUTHOR_SEARCH_LIMIT)),
+                ("серии", lambda: self.api.search_series(query, limit=8)),
+                ("книги", lambda: self.api.search_books(query, limit=10)),
+            )
+            results = await asyncio.gather(
+                *(call() for _, call in searches), return_exceptions=True
+            )
+            collected: list[list] = []
+            failed = 0
+            for (what, call), result in zip(searches, results):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, BaseException):
+                    # Флибуста любит отдавать 502 на одну из веток. Один повтор
+                    # после того, как остальные запросы улеглись, обычно проходит:
+                    # без него точная серия терялась и запрос уходил в «названия».
+                    log.warning("поиск (%s) не удался: %s; повторяю", what, result)
+                    try:
+                        result = await call()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - деградируем, не падаем
+                        log.warning("повтор поиска (%s) тоже не удался: %s", what, exc)
+                        failed += 1
+                        result = []
+                collected.append(list(result))
+            if failed == len(searches):
+                raise SearchUnavailable(
+                    f"все ветки поиска {query!r} недоступны: сайт Флибусты не отвечает"
+                )
+            authors_hits, series_hits, books = collected
 
         scores = IntentScores()
         q = normalize(query)
@@ -362,7 +416,7 @@ class SearchEngine:
         elif kind is SearchKind.SERIES and series_hits:
             await self._fill_series(outcome, series_hits[0])
         elif kind is SearchKind.TITLE and books:
-            await self._fill_title(outcome, books)
+            await self._fill_title(outcome, books, series_hits)
         else:
             # Ничего не нашли, но, возможно, есть частичные попадания — покажем их.
             await self._fill_fallback(outcome, authors_hits, series_hits, books)
@@ -418,7 +472,12 @@ class SearchEngine:
             f"В серии {count} {plural_ru(count, 'книга', 'книги', 'книг')}."
         )
 
-    async def _fill_title(self, outcome: SearchOutcome, books: list[Book]) -> None:
+    async def _fill_title(
+        self,
+        outcome: SearchOutcome,
+        books: list[Book],
+        series_hits: list[SeriesHit] | None = None,
+    ) -> None:
         """Название → совпавшие книги; если они в одной серии — подскажем её."""
         outcome.books = books
         outcome.explanation = (
@@ -430,12 +489,35 @@ class SearchEngine:
         if series_names:
             most_common = max(set(series_names), key=series_names.count)
             if most_common and series_names.count(most_common) >= 2:
-                series_hits = await self.api.search_series(most_common, limit=1)
-                if series_hits:
-                    outcome.series = [await self.api.series_books(series_hits[0].id)]
-                    outcome.alternatives = list(
-                        dict.fromkeys([*outcome.alternatives, SearchKind.SERIES])
-                    )
+                # Общий поиск уже мог вернуть эту серию — не тратим ещё один
+                # HTTP-запрос. Если не вернул, ищем отдельно, но сбой этой
+                # необязательной подсказки не должен ломать основную выдачу.
+                common_norm = normalize(most_common)
+                hits = [
+                    hit for hit in (series_hits or [])
+                    if normalize(hit.name) == common_norm
+                ]
+                if not hits:
+                    try:
+                        hits = await self.api.search_series(most_common, limit=1)
+                    except Exception as exc:  # noqa: BLE001 - подсказка необязательна
+                        log.warning(
+                            "не удалось найти серию %r для подсказки: %s",
+                            most_common, exc,
+                        )
+                        hits = []
+                if hits:
+                    try:
+                        outcome.series = [await self.api.series_books(hits[0].id)]
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "не удалось загрузить серию %r для подсказки: %s",
+                            most_common, exc,
+                        )
+                    else:
+                        outcome.alternatives = list(
+                            dict.fromkeys([*outcome.alternatives, SearchKind.SERIES])
+                        )
 
     async def _fill_fallback(
         self,
@@ -450,11 +532,16 @@ class SearchEngine:
         outcome.books = books[:10]
         if series_hits:
             for hit in series_hits[:3]:
-                outcome.series.append(await self.api.series_books(hit.id))
+                try:
+                    outcome.series.append(await self.api.series_books(hit.id))
+                except Exception as exc:  # noqa: BLE001 - частичная выдача лучше ошибки
+                    log.warning(
+                        "не удалось загрузить серию %r в неоднозначной выдаче: %s",
+                        hit.name, exc,
+                    )
 
         if outcome.authors or outcome.books or outcome.series:
             outcome.explanation = "Запрос неоднозначный — вот что удалось найти:"
         else:
             outcome.kind = SearchKind.UNKNOWN
             outcome.explanation = f"По запросу «{outcome.query}» ничего не нашлось. Попробуйте иначе."
-

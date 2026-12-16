@@ -37,7 +37,7 @@ from aiogram.types import (
 )
 
 from bot.config import Settings
-from bot.flibusta.flibusta_api import FlibustaAPI
+from bot.flibusta.flibusta_api import FlibustaAPI, FlibustaError
 from bot.models import Book, DownloadMode, SearchKind, SearchOutcome, dedupe_books
 from bot.search.engine import SearchEngine
 from bot.ui.downloader import Downloader, EpubResult, make_plans
@@ -103,6 +103,12 @@ _WELCOME = (
     "покажу только эту серию. Длинный список листается «◀ 1/30 ▶»."
 )
 
+# Поиск не выполнился из-за недоступности Флибусты — это не «ничего не нашлось».
+_SEARCH_UNAVAILABLE = (
+    "Не удалось связаться с Флибустой — поиск временно недоступен. "
+    "Попробуйте чуть позже."
+)
+
 
 def build_router(ctx: BotContext) -> Router:
     """Собирает Router со всеми обработчиками, замкнутыми на ctx."""
@@ -130,6 +136,11 @@ def build_router(ctx: BotContext) -> Router:
         await message.bot.send_chat_action(message.chat.id, "typing")
         try:
             outcome = await ctx.engine.search(query)
+        except FlibustaError:
+            # Сайт/зеркала не ответили: не выдаём это за «ничего не нашлось».
+            log.warning("поиск %r: Флибуста недоступна", query, exc_info=True)
+            await message.answer(_SEARCH_UNAVAILABLE)
+            return
         except Exception:  # noqa: BLE001 - не роняем бота на одной ошибке
             log.exception("поиск %r не удался", query)
             await message.answer("Не удалось выполнить поиск. Попробуйте позже.")
@@ -171,6 +182,10 @@ def build_router(ctx: BotContext) -> Router:
         await query.answer("Переискиваю…")
         try:
             outcome = await ctx.engine.search_as(selection.title, SearchKind(kind_raw))
+        except FlibustaError:
+            log.warning("альтернативный поиск: Флибуста недоступна", exc_info=True)
+            await query.message.answer(_SEARCH_UNAVAILABLE)  # type: ignore[union-attr]
+            return
         except Exception:  # noqa: BLE001
             log.exception("альтернативный поиск не удался")
             await query.message.answer("Не удалось выполнить поиск.")  # type: ignore[union-attr]

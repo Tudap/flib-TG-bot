@@ -9,9 +9,10 @@
 
 Используются эндпоинты, которые подтверждены живыми запросами::
 
-    GET /booksearch?ask=<q>&cha=on   — поиск авторов («Найденные писатели»)
-    GET /booksearch?ask=<q>&chs=on   — поиск серий   («Найденные серии»)
-    GET /booksearch?ask=<q>&chb=on   — поиск книг    («Найденные книги»)
+    GET /booksearch?ask=<q>          — общий поиск: авторы, серии и книги
+    GET /booksearch?ask=<q>&cha=on   — только авторы («Найденные писатели»)
+    GET /booksearch?ask=<q>&chs=on   — только серии   («Найденные серии»)
+    GET /booksearch?ask=<q>&chb=on   — только книги   («Найденные книги»)
     GET /a/<id>                      — страница автора (книги по сериям)
     GET /s/<id>   (alias /sequence/<id>) — страница серии (книги по порядку)
     GET /b/<id>                      — карточка книги
@@ -25,8 +26,12 @@
 ====================================
 
 * :class:`FlibustaAPI` — единственная точка входа. Все методы async.
-* Поиск: :meth:`search_authors`, :meth:`search_series`, :meth:`search_books`,
+* Поиск: :meth:`search_all` (один запрос на все три раздела),
+  :meth:`search_authors`, :meth:`search_series`, :meth:`search_books`,
   :meth:`author_books`, :meth:`series_books`, :meth:`books_by_ids`.
+* Зеркала: если основное зеркало не отвечает, запрос автоматически уходит
+  на запасное из ``FLIBUSTA_MIRRORS``; удачное зеркало запоминается, а
+  упавшее на время перестаёт дёргаться.
 * Скачивание: :meth:`download_fb2` (с ретраями, таймаутами, перебором зеркал).
 * Кэш: результаты поиска кэшируются в памяти (TTL + LRU), поэтому повторный
   запрос не трогает сеть.
@@ -48,7 +53,7 @@ import logging
 import random
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import httpx
@@ -67,9 +72,20 @@ __all__ = [
     "IndexNotReady",
     "AuthorHit",
     "SeriesHit",
+    "SearchResults",
 ]
 
 log = logging.getLogger(__name__)
+
+# Сколько секунд не трогать зеркало, которое не ответило по сети (таймаут,
+# обрыв соединения). Через это время его снова попробуют — маршрут мог
+# починиться. Успешное зеркало запоминается как основное до конца жизни
+# процесса или до собственного сбоя.
+_MIRROR_COOLDOWN_SECONDS = 300.0
+
+# Минимальная пауза перед повтором после HTTP 429 (если сервер не прислал
+# Retry-After): сайт просит сбавить темп, и 1.5 секунды обычно недостаточно.
+_RATE_LIMIT_DELAY_SECONDS = 4.0
 
 
 # --------------------------------------------------------------------------- #
@@ -120,6 +136,20 @@ class SeriesHit:
     books_count: int = 0
     exact: bool = False
     score: float = 0.0
+
+
+@dataclass(slots=True)
+class SearchResults:
+    """Результат одного общего запроса ``/booksearch?ask=…``.
+
+    Флибуста отдаёт в одной странице сразу три раздела («Найденные писатели»,
+    «Найденные серии», «Найденные книги») — это в три раза меньше запросов,
+    чем три отдельных поиска, и меньше шансов получить 429.
+    """
+
+    authors: list[AuthorHit] = field(default_factory=list)
+    series: list[SeriesHit] = field(default_factory=list)
+    books: list[Book] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -488,6 +518,11 @@ class FlibustaAPI:
         self._client: httpx.AsyncClient | None = None
         self._last_request = 0.0
         self._throttle_lock = asyncio.Lock()
+        # Какое зеркало ответило последним и до какого времени не трогать
+        # упавшие. Активное зеркало пробуем первым, чтобы не ждать таймаут
+        # недоступного хоста на каждом запросе.
+        self._active_mirror: str | None = None
+        self._mirror_down_until: dict[str, float] = {}
 
         self._book_cache: TTLCache[int, Book] = TTLCache(
             maxsize=self.settings.cache_max_entries, ttl=self.settings.cache_ttl
@@ -522,7 +557,11 @@ class FlibustaAPI:
             follow_redirects=True,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
         )
-        log.info("FlibustaAPI подключён к %s", self.settings.flibusta_base_url)
+        log.info(
+            "FlibustaAPI подключён к %s (запасные: %s)",
+            self.settings.flibusta_base_url,
+            ", ".join(self.settings.all_mirrors()[1:]) or "нет",
+        )
 
     async def close(self) -> None:
         """Закрывает HTTP-клиент."""
@@ -555,42 +594,179 @@ class FlibustaAPI:
                 await asyncio.sleep(wait)
             self._last_request = time.monotonic()
 
+    def _url_for(self, base: str, path: str) -> str:
+        return f"{base.rstrip('/')}/{path.lstrip('/')}"
+
     def _url(self, path: str) -> str:
-        return f"{self.settings.flibusta_base_url.rstrip('/')}/{path.lstrip('/')}"
+        """URL на активном (или основном) зеркале — для диагностики/тестов."""
+        base = self._active_mirror or self.settings.flibusta_base_url
+        return self._url_for(base, path)
+
+    def _candidate_mirrors(self) -> list[str]:
+        """Зеркала в порядке попытки: активное первым, затем остальные."""
+        mirrors = list(self.settings.all_mirrors())
+        if not mirrors:
+            mirrors = [self.settings.flibusta_base_url]
+        if self._active_mirror in mirrors:
+            mirrors.remove(self._active_mirror)
+            mirrors.insert(0, self._active_mirror)
+        return mirrors
+
+    def _mark_mirror_down(self, base: str) -> None:
+        """Запоминает, что зеркало не отвечает, и на время исключает его."""
+        self._mirror_down_until[base] = time.monotonic() + _MIRROR_COOLDOWN_SECONDS
+        if self._active_mirror == base:
+            self._active_mirror = None
+
+    def _mirror_is_down(self, base: str) -> bool:
+        return self._mirror_down_until.get(base, 0.0) > time.monotonic()
 
     async def _get(self, path: str, *, allow_404: bool = False) -> str | None:
-        """GET страницы с ретраями и паузами. Возвращает HTML или None на 404.
+        """GET страницы с ретраями, паузами и перебором зеркал.
+
+        Если основное зеркало не отдаёт страницу (таймаут, обрыв, 5xx/429 после
+        всех повторов), запрос автоматически пробует запасные. Успешное зеркало
+        становится активным и используется первым в следующих запросах; упавшее
+        по сети на время исключается.
 
         :param allow_404: если True, 404 возвращает None вместо ошибки.
         """
         client = self._require_client()
-        url = self._url(path)
-        last_error: Exception | None = None
+        mirrors = self._candidate_mirrors()
 
-        for attempt in range(1, self.settings.request_retries + 1):
-            await self._throttle()
-            try:
-                response = await client.get(url)
-            except httpx.HTTPError as exc:
-                last_error = exc
-            else:
-                if response.status_code == 404 and allow_404:
-                    return None
-                if response.status_code == 404:
-                    raise BookNotFound(f"страница {path} не найдена")
-                if 200 <= response.status_code < 300:
-                    return response.text
-                last_error = FlibustaError(f"HTTP {response.status_code} для {path}")
+        # Сначала только «живые» зеркала. Если живых нет — пробуем все: вдруг
+        # маршрут уже починился, а cooldown ещё не истёк.
+        healthy = [base for base in mirrors if not self._mirror_is_down(base)]
+        candidates = healthy or mirrors
 
-            if attempt < self.settings.request_retries:
-                delay = min(8.0, 1.5 ** attempt) + random.uniform(0, 0.5)
-                log.warning(
-                    "запрос %s не удался (попытка %d/%d): %s; повтор через %.1f с",
-                    path, attempt, self.settings.request_retries, last_error, delay,
-                )
-                await asyncio.sleep(delay)
+        page_timeout = httpx.Timeout(
+            connect=min(5.0, self.settings.request_timeout),
+            read=self.settings.request_timeout,
+            write=10.0,
+            pool=10.0,
+        )
+        errors: list[str] = []
 
-        raise FlibustaError(f"не удалось загрузить {path}: {last_error}")
+        for base in candidates:
+            last_error: Exception | None = None
+            next_delay: float | None = None
+
+            for attempt in range(1, self.settings.request_retries + 1):
+                await self._throttle()
+                url = self._url_for(base, path)
+                next_delay = None
+                try:
+                    response = await client.get(url, timeout=page_timeout)
+                except httpx.TransportError as exc:
+                    # Сеть не пускает на это зеркало (таймаут/обрыв). Повторять
+                    # его же бессмысленно — сразу идём к следующему.
+                    last_error = exc
+                    log.warning(
+                        "зеркало %s недоступно (%s): %s; пробую следующее",
+                        base, type(exc).__name__, exc or "нет ответа",
+                    )
+                    self._mark_mirror_down(base)
+                    break
+                except httpx.HTTPError as exc:
+                    last_error = exc
+                else:
+                    if response.status_code == 404 and allow_404:
+                        return None
+                    if response.status_code == 404:
+                        raise BookNotFound(f"страница {path} не найдена")
+                    if 200 <= response.status_code < 300:
+                        if base != self._active_mirror:
+                            log.debug(
+                                "страница %s получена с зеркала %s", path, base
+                            )
+                        self._active_mirror = base
+                        self._mirror_down_until.pop(base, None)
+                        return response.text
+
+                    last_error = FlibustaError(
+                        f"HTTP {response.status_code} для {path}"
+                    )
+                    if response.status_code == 429:
+                        next_delay = _retry_after_seconds(
+                            response.headers.get("Retry-After")
+                        )
+
+                if attempt < self.settings.request_retries:
+                    delay = min(8.0, 1.5 ** attempt) + random.uniform(0, 0.5)
+                    if next_delay is not None:
+                        # Сервер сам сказал, сколько ждать.
+                        delay = max(delay, next_delay)
+                    elif last_error is not None and "HTTP 429" in str(last_error):
+                        delay = max(delay, _RATE_LIMIT_DELAY_SECONDS * attempt)
+                    log.warning(
+                        "запрос %s с зеркала %s не удался (попытка %d/%d): %s; "
+                        "повтор через %.1f с",
+                        path, base, attempt, self.settings.request_retries,
+                        last_error, delay,
+                    )
+                    await asyncio.sleep(delay)
+
+            if last_error is not None:
+                errors.append(f"{base}: {last_error}")
+
+        detail = "; ".join(errors) if errors else "нет ответа"
+        raise FlibustaError(
+            f"не удалось загрузить {path} ни с одного зеркала ({detail})"
+        )
+
+    # ------------------------------------------------------------------ #
+    # Общий поиск: одна страница со всеми разделами
+    # ------------------------------------------------------------------ #
+
+    async def search_all(
+        self,
+        query: str,
+        *,
+        authors_limit: int = 20,
+        series_limit: int = 8,
+        books_limit: int = 10,
+    ) -> SearchResults:
+        """Ищет авторов, серии и книги одним запросом ``/booksearch?ask=…``.
+
+        Без флагов ``cha/chs/chb`` сайт сам возвращает все разделы, в которых
+        есть совпадения. Это один HTTP-запрос вместо трёх: меньше нагрузка на
+        Флибусту, быстрее ответ и реже 429.
+        """
+        q = normalize(query)
+        if not q:
+            return SearchResults()
+
+        key = cache_key("search_all", q, authors_limit, series_limit, books_limit)
+        if (cached := self._search_cache.get(key)) is not None:
+            return cached  # type: ignore[return-value]
+
+        html = await self._get(f"booksearch?ask={_urlencode(query)}") or ""
+
+        authors = _parse_author_search(html)
+        for hit in authors:
+            name_norm = normalize(hit.author.name)
+            hit.exact = name_norm == q
+            hit.score = 1.0 if hit.exact else _score(name_norm, q)
+
+        series = _parse_series_search(html)
+        for hit in series:
+            name_norm = normalize(hit.name)
+            hit.exact = name_norm == q
+            hit.score = 1.0 if hit.exact else _score(name_norm, q)
+
+        books = _parse_book_search(html)
+
+        result = SearchResults(
+            authors=authors[:authors_limit],
+            series=series[:series_limit],
+            books=books[:books_limit],
+        )
+        self._search_cache.set(key, result)
+        log.debug(
+            "общий поиск %r: авторов %d, серий %d, книг %d",
+            query, len(result.authors), len(result.series), len(result.books),
+        )
+        return result
 
     # ------------------------------------------------------------------ #
     # Поиск: авторы
@@ -833,7 +1009,12 @@ class FlibustaAPI:
         """
         client = self._require_client()
 
-        mirrors = [mirror] if mirror else [self.settings.flibusta_download_host, *self.settings.all_mirrors()]
+        if mirror:
+            mirrors = [mirror]
+        else:
+            # Сначала хост раздачи, потом активное/запасные зеркала, без дублей.
+            order = [self.settings.flibusta_download_host, *self._candidate_mirrors()]
+            mirrors = list(dict.fromkeys(order))
         last_error: Exception | None = None
 
         for attempt in range(1, self.settings.request_retries + 1):
@@ -881,6 +1062,7 @@ class FlibustaAPI:
         """Краткая статистика кэшей (для /stats в боте)."""
         return {
             "base_url": self.settings.flibusta_base_url,
+            "active_mirror": self._active_mirror,
             "download_host": self.settings.flibusta_download_host,
             "cache": {
                 "search": self._search_cache.stats(),
@@ -906,6 +1088,17 @@ def _urlencode(text: str) -> str:
     import urllib.parse
 
     return urllib.parse.quote_plus(text)
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    """``Retry-After`` в секундах → число; None, если заголовка нет/не число."""
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return max(0.0, min(seconds, 120.0))
 
 
 def _score(name_norm: str, q: str) -> float:

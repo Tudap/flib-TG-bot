@@ -2,9 +2,9 @@
 
 import pytest
 
-from bot.flibusta.flibusta_api import AuthorHit
+from bot.flibusta.flibusta_api import AuthorHit, SearchResults
 from bot.models import Author, Book, SearchKind
-from bot.search.engine import SearchEngine
+from bot.search.engine import SearchEngine, SearchUnavailable
 
 
 class FakeAPI:
@@ -379,3 +379,99 @@ def test_series_books_sorted_by_number_not_page_order():
     from bot.grouping.volumes import sort_books_by_volume
 
     assert [b.series_number for b in sort_books_by_volume(ref.books)] == [1, 4, 7]
+
+
+class _DeadAPI(FakeAPI):
+    """Все три ветки поиска падают: зеркала недоступны."""
+
+    async def search_authors(self, query, *, limit=8):
+        raise RuntimeError("connect timeout")
+
+    async def search_series(self, query, *, limit=8):
+        raise RuntimeError("connect timeout")
+
+    async def search_books(self, query, *, limit=10):
+        raise RuntimeError("connect timeout")
+
+
+@pytest.mark.asyncio
+async def test_all_search_branches_failing_raises_unavailable():
+    engine = SearchEngine(_DeadAPI())
+
+    with pytest.raises(SearchUnavailable):
+        await engine.search("что-то")
+
+
+class _CombinedAPI(FakeAPI):
+    """API с общим поиском: движок должен использовать именно его."""
+
+    def __init__(self, results, *, fail_times=0, **kwargs):
+        super().__init__(**kwargs)
+        self.results = results
+        self.fail_times = fail_times
+        self.combined_calls = 0
+        self.legacy_calls = 0
+
+    async def search_authors(self, query, *, limit=8):
+        self.legacy_calls += 1
+        return await super().search_authors(query, limit=limit)
+
+    async def search_series(self, query, *, limit=8):
+        self.legacy_calls += 1
+        return await super().search_series(query, limit=limit)
+
+    async def search_books(self, query, *, limit=10):
+        self.legacy_calls += 1
+        return await super().search_books(query, limit=limit)
+
+    async def search_all(self, query, *, authors_limit=20, series_limit=8, books_limit=10):
+        self.combined_calls += 1
+        if self.combined_calls <= self.fail_times:
+            raise RuntimeError("HTTP 429")
+        return self.results
+
+
+def _author_results(name="Иван Валерьевич Оченков"):
+    return SearchResults(
+        authors=[AuthorHit(Author(id=1, name=name), exact=False, score=0.85)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_engine_uses_combined_search_instead_of_three_requests():
+    api = _CombinedAPI(
+        _author_results(),
+        author_books=[_book(1, "Юнга", series_name="Воздушные фрегаты", series_number=1)],
+    )
+    engine = SearchEngine(api)
+
+    outcome = await engine.search("Оченков")
+
+    assert outcome.kind is SearchKind.AUTHOR
+    assert api.combined_calls == 1
+    assert api.legacy_calls == 0
+    assert [b.id for b in outcome.ordered_books()] == [1]
+
+
+@pytest.mark.asyncio
+async def test_combined_search_retries_once_after_error():
+    api = _CombinedAPI(_author_results(), fail_times=1, author_books=[_book(1, "Юнга")])
+    engine = SearchEngine(api)
+
+    outcome = await engine.search("Оченков")
+
+    assert outcome.kind is SearchKind.AUTHOR
+    assert api.combined_calls == 2
+    assert api.legacy_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_combined_search_failing_twice_raises_unavailable():
+    api = _CombinedAPI(_author_results(), fail_times=2)
+    engine = SearchEngine(api)
+
+    with pytest.raises(SearchUnavailable):
+        await engine.search("Оченков")
+
+    assert api.combined_calls == 2
+    assert api.legacy_calls == 0

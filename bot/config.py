@@ -32,12 +32,17 @@ class Settings(BaseSettings):
     # --- Флибуста ---
     # Основное зеркало: с него идут поиск (/booksearch) и страницы /a /s /b.
     flibusta_base_url: str = Field("https://flibusta.is", alias="FLIBUSTA_BASE_URL")
+    # Запасные зеркала для поиска и страниц. flibusta.site — полноценное
+    # зеркало с той же разметкой, что и flibusta.is; flibusta.club осталась
+    # на старой разметке и умеет искать только авторов, поэтому в список по
+    # умолчанию не входит (её можно добавить вручную, но поиск книг и серий
+    # на ней работать не будет).
     flibusta_mirrors: list[str] = Field(
-        default_factory=lambda: ["https://flibusta.is", "https://flibusta.club"],
+        default_factory=lambda: ["https://flibusta.site"],
         alias="FLIBUSTA_MIRRORS",
     )
     # Флибуста болезненно относится к нагрузке: держим паузу между запросами.
-    rate_limit_interval: float = Field(1.5, alias="RATE_LIMIT_INTERVAL")
+    rate_limit_interval: float = Field(2.0, alias="RATE_LIMIT_INTERVAL")
     # Хост для скачивания файлов (fb2). Отдельно от flibusta_base_url: раздача
     # файлов исторически живёт на flibusta.site, а поиск — на flibusta.is.
     flibusta_download_host: str = Field(

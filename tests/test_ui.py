@@ -1038,6 +1038,60 @@ def test_build_router_registers_all_callbacks():
     assert len(router.callback_query.handlers) >= 9
 
 
+class _DownEngine:
+    """Поиск не выполнился: Флибуста/зеркала не отвечают."""
+
+    async def search(self, query):
+        from bot.search.engine import SearchUnavailable
+
+        raise SearchUnavailable("все ветки поиска недоступны")
+
+
+class _SearchBot:
+    async def send_chat_action(self, *args, **kwargs) -> None:
+        return None
+
+
+class _SearchMessage:
+    def __init__(self, text: str) -> None:
+        from types import SimpleNamespace
+
+        self.text = text
+        self.chat = SimpleNamespace(id=1)
+        self.bot = _SearchBot()
+        self.texts: list[str] = []
+
+    async def answer(self, text: str, **kwargs) -> None:
+        self.texts.append(text)
+
+
+@pytest.mark.asyncio
+async def test_search_outage_says_unavailable_not_nothing_found():
+    """Сбой связи не должен маскироваться под «ничего не нашлось»."""
+    from bot.ui.handlers import BotContext, build_router
+
+    ctx = BotContext(
+        api=object(),  # type: ignore[arg-type]
+        engine=_DownEngine(),  # type: ignore[arg-type]
+        store=SelectionStore(),
+        downloader=object(),  # type: ignore[arg-type]
+        settings=_FakeSettings(),  # type: ignore[arg-type]
+    )
+    router = build_router(ctx)
+    on_search = next(
+        h.callback
+        for h in router.message.handlers
+        if getattr(h.callback, "__name__", "") == "on_search"
+    )
+    message = _SearchMessage("Оченков")
+
+    await on_search(message)
+
+    assert message.texts
+    assert "Не удалось связаться с Флибустой" in message.texts[0]
+    assert "ничего не нашлось" not in message.texts[0]
+
+
 # --------------------------------------------------------------------------- #
 # Имя файла: сколько книг собрано
 # --------------------------------------------------------------------------- #
