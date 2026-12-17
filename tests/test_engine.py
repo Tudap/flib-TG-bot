@@ -475,3 +475,137 @@ async def test_combined_search_failing_twice_raises_unavailable():
 
     assert api.combined_calls == 2
     assert api.legacy_calls == 0
+
+
+# --------------------------------------------------------------------------- #
+# Порядок слов в имени и пустые карточки авторов
+# --------------------------------------------------------------------------- #
+
+from bot.flibusta.flibusta_api import SeriesHit  # noqa: E402
+from bot.models import SeriesRef  # noqa: E402
+
+
+class _CardsAPI(FakeAPI):
+    """API, где у каждого автора своя страница и свой ответ на обратный запрос."""
+
+    def __init__(self, *, direct, reversed_=None, pages=None, **kwargs):
+        super().__init__(authors=direct, **kwargs)
+        self._reversed = reversed_ or {}
+        self._pages = pages or {}
+        self.reversed_queries: list[str] = []
+
+    async def search_authors(self, query, *, limit=8):
+        self.reversed_queries.append(query)
+        if query in self._reversed:
+            return self._reversed[query]
+        return await super().search_authors(query, limit=limit)
+
+    async def author_books(self, author_id, *, limit=None):
+        return self._pages.get(author_id, [])
+
+
+@pytest.mark.asyncio
+async def test_coauthor_card_without_books_finds_author_in_reversed_order():
+    """«Сергей Линник» находит пустую карточку соавторов — ищем «Линник Сергей»."""
+    api = _CardsAPI(
+        direct=[
+            AuthorHit(
+                Author(id=1, name="Алексей Вязовский Сергей Линник", books_count=0),
+                score=0.5,
+            )
+        ],
+        reversed_={
+            "Линник Сергей": [
+                AuthorHit(Author(id=2, name="Сергей Линник", books_count=36), score=0.9)
+            ]
+        },
+        pages={2: [_book(712255, "15 ножевых", authors=["Сергей Линник"],
+                         series_name="15 ножевых", series_number=2)]},
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Сергей Линник")
+
+    assert "Линник Сергей" in api.reversed_queries
+    assert outcome.kind is SearchKind.AUTHOR
+    assert [a.name for a in outcome.authors] == ["Сергей Линник"]
+    assert [b.id for b in outcome.ordered_books()] == [712255]
+
+
+@pytest.mark.asyncio
+async def test_title_query_does_not_trigger_reversed_author_search():
+    api = _CardsAPI(
+        direct=[],
+        books=[_book(1, "Осколки клана. Том 1"), _book(2, "Осколки клана. Том 2")],
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Осколки клана")
+
+    assert outcome.kind is SearchKind.TITLE
+    assert api.reversed_queries == ["Осколки клана"]  # только исходный запрос
+
+
+@pytest.mark.asyncio
+async def test_empty_author_card_falls_back_to_namesake_with_books():
+    """Карточка с тем же именем пустая — берём другого автора с книгами."""
+    api = _CardsAPI(
+        direct=_hits(
+            ("Иван Петрович Петров", 7, 0.9),
+            ("Иван Петров", 0, 0.8),
+        ),
+        pages={2: [_book(5, "Повесть", authors=["Иван Петров"])]},
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Иван Петров")
+
+    assert outcome.kind is SearchKind.AUTHOR
+    assert [a.name for a in outcome.authors] == ["Иван Петров"]
+    assert [b.id for b in outcome.ordered_books()] == [5]
+
+
+@pytest.mark.asyncio
+async def test_single_word_namesake_card_asks_to_choose():
+    """«Толстой» — точная карточка-однофамилец без книг не должна скрывать Льва."""
+    api = _CardsAPI(
+        direct=[
+            AuthorHit(Author(id=112836, name="Толстой", books_count=0), exact=True, score=1.0),
+            AuthorHit(Author(id=12507, name="Лев Николаевич Толстой", books_count=883), score=0.9),
+        ],
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Толстой")
+
+    assert outcome.kind is SearchKind.AUTHOR
+    assert [a.name for a in outcome.authors] == ["Лев Николаевич Толстой", "Толстой"]
+    assert outcome.books == []
+    assert "выбери нужного" in outcome.explanation
+
+
+@pytest.mark.asyncio
+async def test_empty_series_falls_back_to_title_search():
+    """Серия найдена, но книг в ней нет — показываем книги по названию."""
+    api = _CardsAPI(
+        direct=[],
+        series=[SeriesHit(id=114268, name="Не Гамлет", books_count=1, exact=True, score=1.0)],
+        series_books=SeriesRef(id=114268, name="Не Гамлет", books=[]),
+        books=[_book(895422, "Не Гамлет", authors=["Сергей Линник"])],
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Не Гамлет")
+
+    assert outcome.kind is SearchKind.TITLE
+    assert outcome.series == []
+    assert [b.id for b in outcome.books] == [895422]
+
+
+@pytest.mark.asyncio
+async def test_empty_series_without_books_stays_series():
+    api = _CardsAPI(
+        direct=[],
+        series=[SeriesHit(id=114268, name="Не Гамлет", books_count=1, exact=True, score=1.0)],
+        series_books=SeriesRef(id=114268, name="Не Гамлет", books=[]),
+    )
+    engine = SearchEngine(api)
+    outcome = await engine.search("Не Гамлет")
+
+    assert outcome.kind is SearchKind.SERIES
+    assert [ref.id for ref in outcome.series] == [114268]

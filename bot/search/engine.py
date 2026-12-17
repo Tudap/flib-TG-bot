@@ -23,6 +23,7 @@ from bot.flibusta.flibusta_api import (
     FlibustaAPI,
     FlibustaError,
     SeriesHit,
+    _score,
 )
 from bot.grouping.volumes import sort_books_by_volume
 from bot.models import (
@@ -118,6 +119,16 @@ def _is_full_name_match(query: str, name: str) -> bool:
     return len(query_tokens) >= 2 and all(q in name_words for q in query_tokens)
 
 
+def _has_extra_name_words(query: str, name: str) -> bool:
+    """В имени автора есть лишние слова сверх запроса.
+
+    «Лев Толстой» → «Лев Николаевич Толстой»: лишнее только отчество, это тот
+    же автор. А «Сергей Линник» → «Алексей Вязовский Сергей Линник»: два
+    лишних слова, это уже соавторская карточка, и она часто пустая.
+    """
+    return len(tokens(name)) - len(tokens(query)) > 1
+
+
 class SearchEngine:
     """Классифицирует запрос и собирает SearchOutcome поверх FlibustaAPI."""
 
@@ -205,6 +216,24 @@ class SearchEngine:
         scores = IntentScores()
         q = normalize(query)
         single_word = len(q.split()) == 1
+
+        # Флибуста чувствительна к порядку слов в имени: «Сергей Линник»
+        # может вернуть только соавторскую карточку «Алексей Вязовский Сергей
+        # Линник» без книг, а настоящий «Сергей Линник» находится по «Линник
+        # Сергей». Если ни одного «чистого» автора нет — повторяем запрос с
+        # обратным порядком слов и добавляем найденных авторов к выдаче.
+        if self._should_search_reversed(query, authors_hits, series_hits, q):
+            known_ids = {hit.author.id for hit in authors_hits}
+            for hit in await self._search_authors_reversed(query):
+                if hit.author.id in known_ids:
+                    continue
+                if not author_matches_query(query, hit.author.name):
+                    continue
+                name_norm = normalize(hit.author.name)
+                hit.exact = name_norm == q
+                hit.score = 1.0 if hit.exact else _score(name_norm, q)
+                authors_hits.append(hit)
+                known_ids.add(hit.author.id)
 
         # --- автор ---
         if authors_hits:
@@ -318,6 +347,88 @@ class SearchEngine:
     # ------------------------------------------------------------------ #
 
     @staticmethod
+    def _should_search_reversed(
+        query: str,
+        authors_hits: list[AuthorHit],
+        series_hits: list[SeriesHit],
+        q: str,
+    ) -> bool:
+        """Повторять ли поиск авторов с обратным порядком слов."""
+        if len(q.split()) < 2 or not looks_like_person_name(query):
+            return False
+        if any(hit.exact for hit in series_hits):
+            return False
+        relevant = SearchEngine._relevant_authors(query, authors_hits)
+        if not relevant:
+            # Совсем нет авторов — это может быть название («Осколки клана»),
+            # лишний запрос для каждого такого названия не нужен.
+            return False
+        return all(_has_extra_name_words(query, hit.author.name) for hit in relevant)
+
+    async def _search_authors_reversed(self, query: str) -> list[AuthorHit]:
+        """Авторы по запросу с обратным порядком слов («Линник Сергей»)."""
+        reordered = " ".join(reversed(query.split()))
+        search_all = getattr(self.api, "search_all", None)
+        try:
+            if callable(search_all):
+                combined = await search_all(
+                    reordered,
+                    authors_limit=_AUTHOR_SEARCH_LIMIT,
+                    series_limit=0,
+                    books_limit=0,
+                )
+                return list(combined.authors)
+            return list(
+                await self.api.search_authors(reordered, limit=_AUTHOR_SEARCH_LIMIT)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - необязательная попытка
+            log.warning(
+                "поиск %r с обратным порядком слов не удался: %s", reordered, exc
+            )
+            return []
+
+    async def _find_author_with_books(
+        self,
+        query: str,
+        failed_id: int | None,
+        hits: list[AuthorHit],
+    ) -> tuple[AuthorHit, list[Book]] | None:
+        """Другой подходящий автор, у которого на странице есть книги.
+
+        Карточка-синоним или соавторская запись может не иметь книг, хотя
+        рядом есть настоящий автор с тем же именем.
+        """
+        candidates: list[AuthorHit] = []
+        seen: set[int | None] = {failed_id}
+        for hit in self._relevant_authors(query, hits):
+            if hit.author.id in seen:
+                continue
+            candidates.append(hit)
+            seen.add(hit.author.id)
+        if len(tokens(query)) >= 2:
+            for hit in await self._search_authors_reversed(query):
+                if hit.author.id in seen:
+                    continue
+                if not author_matches_query(query, hit.author.name):
+                    continue
+                candidates.append(hit)
+                seen.add(hit.author.id)
+        candidates.sort(
+            key=lambda h: (
+                -(h.author.books_count or 0),
+                -h.score,
+                h.author.name,
+            )
+        )
+        for candidate in candidates:
+            books = await self.api.author_books(candidate.author.id or 0)
+            if books:
+                return candidate, books
+        return None
+
+    @staticmethod
     def _relevant_authors(query: str, hits: list[AuthorHit]) -> list[AuthorHit]:
         """Авторы, чьё имя действительно похоже на запрос.
 
@@ -370,11 +481,19 @@ class SearchEngine:
         однозначен, «Толстой» — нет. Точное имя и запрос из двух слов
         («Лев Толстой») считаем однозначными.
         """
-        if len(hits) < 2 or hits[0].exact:
+        relevant = self._relevant_authors(query, hits)
+        if len(relevant) < 2:
             return False
-        if len(self._relevant_authors(query, hits)) < 2:
+        top = relevant[0]
+        if len(tokens(query)) < 2 and top.exact:
+            # Однословный запрос «Толстой» на «лёгкой» выдаче Флибусты даёт
+            # точное совпадение с пустой карточкой-однофамильцем «Толстой»
+            # (id 112836). Спрашивать у пользователя, какой именно Толстой,
+            # правильнее, чем молча показать «книг не нашёл».
+            return True
+        if top.exact:
             return False
-        return not _is_full_name_match(query, hits[0].author.name)
+        return not _is_full_name_match(query, top.author.name)
 
     def _author_choice(
         self,
@@ -412,9 +531,20 @@ class SearchEngine:
         )
 
         if kind is SearchKind.AUTHOR and authors_hits:
-            await self._fill_author(outcome, authors_hits[0])
+            relevant = self._relevant_authors(query, authors_hits)
+            await self._fill_author(
+                outcome,
+                relevant[0] if relevant else authors_hits[0],
+                authors_hits,
+            )
         elif kind is SearchKind.SERIES and series_hits:
             await self._fill_series(outcome, series_hits[0])
+            if not outcome.series[0].books and books:
+                # Серия нашлась, но книг в ней нет (например, удалены) — не
+                # показываем пустую серию, если по названию что-то есть.
+                outcome.kind = SearchKind.TITLE
+                outcome.series = []
+                await self._fill_title(outcome, books, series_hits)
         elif kind is SearchKind.TITLE and books:
             await self._fill_title(outcome, books, series_hits)
         else:
@@ -423,11 +553,27 @@ class SearchEngine:
 
         return outcome
 
-    async def _fill_author(self, outcome: SearchOutcome, hit: AuthorHit) -> None:
+    async def _fill_author(
+        self,
+        outcome: SearchOutcome,
+        hit: AuthorHit,
+        authors_hits: list[AuthorHit] | None = None,
+    ) -> None:
         """Автор → его книги, сгруппированные по сериям."""
         author = hit.author
         outcome.authors = [author]
         books = await self.api.author_books(author.id or 0)
+
+        if not books and author.id and authors_hits:
+            # Карточка автора без книг (синоним, соавторская запись) — ищем
+            # среди других подходящих авторов и в обратном порядке слов.
+            alternative = await self._find_author_with_books(
+                outcome.query, author.id, authors_hits
+            )
+            if alternative is not None:
+                hit, books = alternative
+                author = hit.author
+                outcome.authors = [author]
 
         if not books:
             outcome.explanation = f"Понял, ищу по автору: {author.name}, но книг не нашёл."

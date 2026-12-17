@@ -167,6 +167,11 @@ _BOOK_ENTRY_RE = re.compile(
     r'<a\s+href="/b/\d+">(?P<title>.*?)</a>',
     re.S,
 )
+# Ссылка на книгу в «лёгкой» разметке страниц автора/серии (без checkbox).
+_BOOK_HREF_RE = re.compile(r'<a\s+href="/b/(?P<book_id>\d+)"[^>]*>(?P<title>.*?)</a>', re.S)
+# Заголовок блока серии на странице автора: <h4><a href="/s/ID">Имя</a></h4>.
+_H4_RE = re.compile(r"<h4[^>]*>(.*?)</h4>", re.S)
+_DELETED_MARK = "удалена из библиотеки"
 # «1523K, 335 с.» или «6292K» или «1.5M».
 _SIZE_RE = re.compile(r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[KM])", re.I)
 _EDITION_YEAR_RE = re.compile(r"издание\s+(\d{4})\s*г", re.I)
@@ -187,6 +192,21 @@ def _clean_title(raw: str) -> str:
     """Название без пометок издания и хвоста формата «(fb2)»."""
     title = strip_edition_notes(clean_spaces(_strip_tags(raw)))
     return clean_spaces(_FORMAT_SUFFIX_RE.sub("", title))
+
+
+def _main_html(html: str) -> str:
+    """Содержимое ``<div id="main">`` без боковых колонок и подвала.
+
+    Нужно, чтобы при разборе страницы автора/серии в ссылки не попадали
+    «популярные книги», «последние комментарии» и прочий шум из сайдбара.
+    """
+    start = html.find('<div id="main"')
+    if start < 0:
+        return html
+    end = html.find('<div id="sidebar', start)
+    if end < 0:
+        end = len(html)
+    return html[start:end]
 
 
 def _href_id(href: str, prefix: str) -> int | None:
@@ -310,40 +330,117 @@ def _parse_book_search(html: str) -> list[Book]:
     return books
 
 
+def _parse_plain_books(main: str) -> list[tuple[int, int, str, str, int | None]]:
+    """Книги «лёгкой» разметки: ``(start, id, title, tail, series_number)``.
+
+    Флибуста отдаёт страницы автора и серии в двух видах. Полный — с
+    ``<input type="checkbox" name="bchk…">`` и формами; лёгкий — просто
+    ссылки на книги строками вида ``1. <a href="/b/…">Название</a> 858K``.
+    Во втором нет ни чекбоксов, ни ссылок на скачивание, зато есть пометка
+    «книга удалена из библиотеки» у вырезанных книг — их пропускаем (в полной
+    разметке их просто нет).
+
+    ``tail`` — текст до ближайшего ``<br>`` после ссылки (размер, пометки),
+    ``start`` — позиция ссылки в ``main``: по ней определяется серия из
+    ближайшего заголовка ``<h4>`` перед книгой.
+    """
+    anchors = list(_BOOK_HREF_RE.finditer(main))
+    result: list[tuple[int, int, str, str, int | None]] = []
+    for index, match in enumerate(anchors):
+        end = anchors[index + 1].start() if index + 1 < len(anchors) else len(main)
+        tail = main[match.end():end].split("<br>", 1)[0]
+        if _DELETED_MARK in tail:
+            continue
+        title = _clean_title(match.group("title"))
+        if not title:
+            continue
+        before = clean_spaces(_strip_tags(main[max(0, match.start() - 80):match.start()]))
+        number_match = re.search(r"(\d+)\.\s*$", before)
+        series_number = int(number_match.group(1)) if number_match else None
+        result.append(
+            (match.start(), int(match.group("book_id")), title, tail, series_number)
+        )
+    return result
+
+
 def _parse_author_page(html: str) -> tuple[str | None, list[Book]]:
     """Разбирает страницу автора: имя автора + все книги (по сериям).
 
-    Каждая книга несёт ``series_id``/``series_name`` из checkbox'а
-    ``id="-<seq_id>"`` и текста ``- N.``, поэтому порядок томов сохраняется.
+    Понимает обе разметки Флибусты:
+
+    * полную — каждая книга несёт ``series_id``/``series_name`` из checkbox'а
+      ``id="-<seq_id>"`` и номер ``- N.``;
+    * лёгкую — без checkbox'ов: серия задаётся заголовком ``<h4>``, номер
+      тома — числом перед ссылкой.
     """
     h1 = re.search(r'<h1 class="title">(.*?)</h1>', html, re.S)
     author_name = clean_spaces(_strip_tags(h1.group(1))) if h1 else None
 
-    # Карта series_id -> имя серии из заголовков блоков серий.
-    series_names: dict[int, str] = {}
-    for sid, name in re.findall(r'<a href="/s/(\d+)"><span[^>]*>(.*?)</span></a>', html, re.S):
-        series_names[int(sid)] = clean_spaces(_strip_tags(name))
+    if _BOOK_ENTRY_RE.search(html):
+        # Карта series_id -> имя серии из заголовков блоков серий.
+        series_names: dict[int, str] = {}
+        for sid, name in re.findall(r'<a href="/s/(\d+)"><span[^>]*>(.*?)</span></a>', html, re.S):
+            series_names[int(sid)] = clean_spaces(_strip_tags(name))
 
-    books: list[Book] = []
-    for match in _BOOK_ENTRY_RE.finditer(html):
-        cb = match.group("cb")
-        book_id = int(match.group("book_id"))
-        series_number = int(match.group("num")) if match.group("num") else None
-        title = _clean_title(match.group("title"))
-        if not title:
-            continue
+        books: list[Book] = []
+        for match in _BOOK_ENTRY_RE.finditer(html):
+            cb = match.group("cb")
+            book_id = int(match.group("book_id"))
+            series_number = int(match.group("num")) if match.group("num") else None
+            title = _clean_title(match.group("title"))
+            if not title:
+                continue
 
+            series_id: int | None = None
+            series_name: str | None = None
+            if cb and cb.startswith("-") and cb[1:].isdigit():
+                series_id = int(cb[1:])
+                series_name = series_names.get(series_id)
+
+            # Форматы доступны прямо в блоке книги.
+            entry = html[match.start(): match.start() + 700]
+            books.append(
+                Book(
+                    id=book_id,
+                    title=title,
+                    authors=[author_name] if author_name else [],
+                    author_ids=[],
+                    series_id=series_id,
+                    series_name=series_name,
+                    series_number=series_number,
+                    has_fb2="/fb2" in entry,
+                    has_epub="/epub" in entry,
+                    formats_known=True,
+                )
+            )
+        return author_name, books
+
+    # Лёгкая разметка: определяем серию по ближайшему <h4> перед книгой.
+    main = _main_html(html)
+    headers: list[tuple[int, int | None, str | None]] = []
+    for header in _H4_RE.finditer(main):
+        inner = header.group(1)
+        link = re.search(r'<a\s+href="/s/(\d+)"[^>]*>(.*?)</a>', inner, re.S)
+        if link:
+            series_id = int(link.group(1))
+            series_name = clean_spaces(_strip_tags(link.group(2)))
+            headers.append((header.end(), series_id, series_name))
+        else:
+            # «Вне серий» — не серия: книги под ним остаются без series_id.
+            name = clean_spaces(_strip_tags(inner))
+            if "вне серий" in normalize(name):
+                name = ""
+            headers.append((header.end(), None, name or None))
+
+    books = []
+    for position, book_id, title, tail, series_number in _parse_plain_books(main):
         series_id: int | None = None
         series_name: str | None = None
-        if cb and cb.startswith("-") and cb[1:].isdigit():
-            series_id = int(cb[1:])
-            series_name = series_names.get(series_id)
-
-        # Форматы доступны прямо в блоке книги.
-        entry = html[match.start(): match.start() + 700]
-        has_fb2 = "/fb2" in entry
-        has_epub = "/epub" in entry
-
+        for header_end, sid, sname in headers:
+            if header_end <= position:
+                series_id, series_name = sid, sname
+            else:
+                break
         books.append(
             Book(
                 id=book_id,
@@ -353,9 +450,8 @@ def _parse_author_page(html: str) -> tuple[str | None, list[Book]]:
                 series_id=series_id,
                 series_name=series_name,
                 series_number=series_number,
-                has_fb2=has_fb2,
-                has_epub=has_epub,
-                formats_known=True,
+                size_kb=_parse_size_kb(tail),
+                formats_known=False,
             )
         )
     return author_name, books
@@ -368,9 +464,9 @@ def _parse_series_page(html: str, series_id: int) -> SeriesRef:
         clean_spaces(_strip_tags(title_match.group(1))) if title_match else "Без названия"
     )
 
-    # Авторы указаны в строке «Авторы:» таблицы.
-    authors_row = re.search(r"<b>Авторы:</b></td><td>(.*?)</td>", html, re.S)
+    # Авторы указаны в строке «Авторы:» таблицы полной разметки.
     authors: list[str] = []
+    authors_row = re.search(r"<b>Авторы:</b></td><td>(.*?)</td>", html, re.S)
     if authors_row:
         for href, link_html in _A_HREF_RE.findall(authors_row.group(1)):
             if href.startswith("/a/"):
@@ -402,6 +498,42 @@ def _parse_series_page(html: str, series_id: int) -> SeriesRef:
                 formats_known=True,
             )
         )
+
+    if not books and not _BOOK_ENTRY_RE.search(html):
+        # Лёгкая разметка: строки «1. <a …>Название</a> - <a …>Автор</a>».
+        main = _main_html(html)
+        anchors = list(_BOOK_HREF_RE.finditer(main))
+        for index, match in enumerate(anchors):
+            end = anchors[index + 1].start() if index + 1 < len(anchors) else len(main)
+            tail = main[match.end():end].split("<br>", 1)[0]
+            if _DELETED_MARK in tail:
+                continue
+            title = _clean_title(match.group("title"))
+            if not title:
+                continue
+            row_authors = [
+                clean_spaces(_strip_tags(text))
+                for href, text in _A_HREF_RE.findall(tail)
+                if href.startswith("/a/") and _strip_tags(text)
+            ]
+            for name in row_authors:
+                if name not in authors:
+                    authors.append(name)
+            before = clean_spaces(_strip_tags(main[max(0, match.start() - 80):match.start()]))
+            number_match = re.search(r"(\d+)\.\s*$", before)
+            books.append(
+                Book(
+                    id=int(match.group("book_id")),
+                    title=title,
+                    authors=list(row_authors),
+                    author_ids=[],
+                    series_id=series_id,
+                    series_name=series_name,
+                    series_number=int(number_match.group(1)) if number_match else None,
+                    size_kb=_parse_size_kb(tail),
+                    formats_known=False,
+                )
+            )
 
     author_line = ", ".join(authors) if authors else None
     return SeriesRef(id=series_id, name=series_name, books=books, author=author_line)
