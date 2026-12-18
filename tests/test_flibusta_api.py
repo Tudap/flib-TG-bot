@@ -89,6 +89,54 @@ async def test_get_raises_when_all_mirrors_are_unreachable():
 
 
 @pytest.mark.asyncio
+async def test_read_timeout_retries_slow_mirror_after_trying_dead_one():
+    """Таймаут чтения — не повод бросать зеркало: под нагрузкой сайт отвечает
+    с задержкой, и повторный запрос обычно проходит. А мёртвое зеркало
+    (ConnectTimeout) пробуем один раз и идём дальше."""
+    attempts = {"slow": 0}
+
+    def handler(url: str):
+        if url.startswith("https://down.example"):
+            return httpx.ConnectTimeout("dead")
+        attempts["slow"] += 1
+        if attempts["slow"] == 1:
+            return httpx.ReadTimeout("slow")
+        return _Response(text="ok")
+
+    api = _api(
+        handler,
+        FLIBUSTA_BASE_URL="https://up.example",
+        FLIBUSTA_MIRRORS=["https://down.example"],
+    )
+
+    assert await api._get("a/1") == "ok"
+    assert api._client.urls == [
+        "https://up.example/a/1",
+        "https://down.example/a/1",
+        "https://up.example/a/1",
+    ]
+    assert api._active_mirror == "https://up.example"
+    assert not api._mirror_is_down("https://up.example")
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_only_marks_mirror_down_after_all_rounds():
+    api = _api(
+        lambda url: httpx.ReadTimeout("slow"),
+        FLIBUSTA_BASE_URL="https://up.example",
+        FLIBUSTA_MIRRORS=[],
+        REQUEST_RETRIES=2,
+    )
+
+    with pytest.raises(FlibustaError):
+        await api._get("a/1")
+
+    # Два раунда — два обращения к одному зеркалу, и только потом cooldown.
+    assert len(api._client.urls) == 2
+    assert api._mirror_is_down("https://up.example")
+
+
+@pytest.mark.asyncio
 async def test_http_5xx_tries_next_mirror_after_primary_exhausted():
     api = _api(
         lambda url: (

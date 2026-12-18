@@ -756,51 +756,72 @@ class FlibustaAPI:
     async def _get(self, path: str, *, allow_404: bool = False) -> str | None:
         """GET страницы с ретраями, паузами и перебором зеркал.
 
-        Если основное зеркало не отдаёт страницу (таймаут, обрыв, 5xx/429 после
-        всех повторов), запрос автоматически пробует запасные. Успешное зеркало
-        становится активным и используется первым в следующих запросах; упавшее
-        по сети на время исключается.
+        Попытки идут раундами: в каждом раунде пробуем все доступные зеркала.
+        Так таймаут на одном зеркале не отменяет весь запрос — запасное
+        пробуется в этом же раунде, а не успевшее ответить зеркало получает
+        ещё шанс в следующем. Это важно для flibusta.site: под нагрузкой она
+        иногда отвечает 10–20 секунд, а иногда не укладывается в 30 секунд,
+        и повторный запрос обычно приходит мгновенно.
+
+        Успешное зеркало становится активным и используется первым в
+        следующих запросах. Зеркало, до которого не удаётся достучаться по
+        сети (ConnectError/ConnectTimeout), на время исключается сразу;
+        медленное или отдающее 5xx/429 — только если не ответило ни в одном
+        из раундов.
 
         :param allow_404: если True, 404 возвращает None вместо ошибки.
         """
         client = self._require_client()
-        mirrors = self._candidate_mirrors()
-
-        # Сначала только «живые» зеркала. Если живых нет — пробуем все: вдруг
-        # маршрут уже починился, а cooldown ещё не истёк.
-        healthy = [base for base in mirrors if not self._mirror_is_down(base)]
-        candidates = healthy or mirrors
-
         page_timeout = httpx.Timeout(
             connect=min(5.0, self.settings.request_timeout),
             read=self.settings.request_timeout,
             write=10.0,
             pool=10.0,
         )
-        errors: list[str] = []
+        rounds = max(1, self.settings.request_retries)
+        errors: dict[str, Exception] = {}
 
-        for base in candidates:
-            last_error: Exception | None = None
-            next_delay: float | None = None
+        for attempt in range(1, rounds + 1):
+            mirrors = self._candidate_mirrors()
+            # Сначала только «живые» зеркала. Если живых нет — пробуем все:
+            # вдруг маршрут уже починился, а cooldown ещё не истёк.
+            healthy = [base for base in mirrors if not self._mirror_is_down(base)]
+            candidates = healthy or mirrors
+            retry_after: float | None = None
+            rate_limited = False
 
-            for attempt in range(1, self.settings.request_retries + 1):
+            for base in candidates:
                 await self._throttle()
                 url = self._url_for(base, path)
-                next_delay = None
                 try:
                     response = await client.get(url, timeout=page_timeout)
                 except httpx.TransportError as exc:
-                    # Сеть не пускает на это зеркало (таймаут/обрыв). Повторять
-                    # его же бессмысленно — сразу идём к следующему.
-                    last_error = exc
+                    errors[base] = exc
+                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        # До зеркала не достучаться по сети: в этом запросе
+                        # его больше не пробуем, но в следующем — снова.
+                        self._mark_mirror_down(base)
                     log.warning(
-                        "зеркало %s недоступно (%s): %s; пробую следующее",
-                        base, type(exc).__name__, exc or "нет ответа",
+                        "запрос %s с зеркала %s не удался (попытка %d/%d): %s: %s",
+                        path,
+                        base,
+                        attempt,
+                        rounds,
+                        type(exc).__name__,
+                        exc or "нет ответа",
                     )
-                    self._mark_mirror_down(base)
-                    break
+                    continue
                 except httpx.HTTPError as exc:
-                    last_error = exc
+                    errors[base] = exc
+                    log.warning(
+                        "запрос %s с зеркала %s не удался (попытка %d/%d): %s",
+                        path,
+                        base,
+                        attempt,
+                        rounds,
+                        exc,
+                    )
+                    continue
                 else:
                     if response.status_code == 404 and allow_404:
                         return None
@@ -815,33 +836,49 @@ class FlibustaAPI:
                         self._mirror_down_until.pop(base, None)
                         return response.text
 
-                    last_error = FlibustaError(
-                        f"HTTP {response.status_code} для {path}"
-                    )
+                    error = FlibustaError(f"HTTP {response.status_code} для {path}")
+                    errors[base] = error
                     if response.status_code == 429:
-                        next_delay = _retry_after_seconds(
+                        rate_limited = True
+                        header_delay = _retry_after_seconds(
                             response.headers.get("Retry-After")
                         )
-
-                if attempt < self.settings.request_retries:
-                    delay = min(8.0, 1.5 ** attempt) + random.uniform(0, 0.5)
-                    if next_delay is not None:
-                        # Сервер сам сказал, сколько ждать.
-                        delay = max(delay, next_delay)
-                    elif last_error is not None and "HTTP 429" in str(last_error):
-                        delay = max(delay, _RATE_LIMIT_DELAY_SECONDS * attempt)
+                        if header_delay is not None:
+                            retry_after = max(retry_after or 0.0, header_delay)
                     log.warning(
                         "запрос %s с зеркала %s не удался (попытка %d/%d): %s; "
-                        "повтор через %.1f с",
-                        path, base, attempt, self.settings.request_retries,
-                        last_error, delay,
+                        "пробую следующее зеркало",
+                        path,
+                        base,
+                        attempt,
+                        rounds,
+                        error,
                     )
-                    await asyncio.sleep(delay)
+                    continue
 
-            if last_error is not None:
-                errors.append(f"{base}: {last_error}")
+            if attempt < rounds:
+                delay = min(8.0, 1.5 ** attempt) + random.uniform(0, 0.5)
+                if retry_after is not None:
+                    # Сервер сам сказал, сколько ждать.
+                    delay = max(delay, retry_after)
+                elif rate_limited:
+                    delay = max(delay, _RATE_LIMIT_DELAY_SECONDS * attempt)
+                log.warning(
+                    "ни одно зеркало не ответило на %s (раунд %d/%d): %s; "
+                    "повтор через %.1f с",
+                    path,
+                    attempt,
+                    rounds,
+                    "; ".join(f"{base}: {err}" for base, err in errors.items()),
+                    delay,
+                )
+                await asyncio.sleep(delay)
 
-        detail = "; ".join(errors) if errors else "нет ответа"
+        # Ни один раунд не увенчался успехом: помечаем все зеркала, которые
+        # подвели, чтобы следующие запросы не ждали их в первую очередь.
+        for base in errors:
+            self._mark_mirror_down(base)
+        detail = "; ".join(f"{base}: {err}" for base, err in errors.items()) or "нет ответа"
         raise FlibustaError(
             f"не удалось загрузить {path} ни с одного зеркала ({detail})"
         )
