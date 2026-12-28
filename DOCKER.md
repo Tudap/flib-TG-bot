@@ -212,7 +212,7 @@ BOT_TOKEN=1234567890:AAH...ваш_токен_от_BotFather
 | `REQUEST_TIMEOUT` | `30` | Таймаут одного запроса, сек |
 | `DOWNLOAD_TIMEOUT` | `120` | Таймаут скачивания книги, сек |
 | `REQUEST_RETRIES` | `3` | Число попыток на один запрос |
-| `USER_AGENT` | Chrome-подобный | User-Agent для запросов |
+| `USER_AGENT` | Chrome-подобный | User-Agent для запросов. Не добавляйте в него «bot»: Флибуста отвечает на такой UA `429 Too Many Requests` |
 | `MAX_EPUB_MB` | `50` | Максимальный размер собранного epub, МБ |
 | `MAX_BOOKS_PER_REQUEST` | `1000` | Максимум книг в одной выборке |
 | `BOOKS_PER_PAGE` | `30` | Книг на странице списка |

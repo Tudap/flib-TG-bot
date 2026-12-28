@@ -57,9 +57,12 @@ class Settings(BaseSettings):
     request_timeout: float = Field(30.0, alias="REQUEST_TIMEOUT")
     download_timeout: float = Field(120.0, alias="DOWNLOAD_TIMEOUT")
     request_retries: int = Field(3, alias="REQUEST_RETRIES")
+    # Флибуста отдаёт 429 всем User-Agent, в которых есть «bot» (проверено:
+    # FlibustaBooksBot/1.0 и даже «Chrome … MyBot/1.0» получают 429, а тот же
+    # Chrome без «bot» — 200). Поэтому UA должен выглядеть как браузерный.
     user_agent: str = Field(
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0 Safari/537.36 FlibustaBooksBot/1.0",
+        "Chrome/120.0 Safari/537.36",
         alias="USER_AGENT",
     )
     proxy: str | None = Field(None, alias="PROXY_URL")

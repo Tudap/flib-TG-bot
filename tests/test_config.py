@@ -23,3 +23,15 @@ def test_json_env_lists_still_supported(monkeypatch):
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     assert settings.flibusta_mirrors == ["https://flibusta.site"]
+
+
+def test_default_user_agent_has_no_bot_word(monkeypatch):
+    """Флибуста отвечает 429 на User-Agent со словом «bot» (даже с Chrome
+    в начале), поэтому по умолчанию UA должен быть обычным браузерным."""
+    monkeypatch.delenv("USER_AGENT", raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "test")
+
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+
+    assert "bot" not in settings.user_agent.lower()
+    assert settings.user_agent.startswith("Mozilla/5.0")
